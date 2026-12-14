@@ -1,5 +1,10 @@
 {
   "version": 1,
+  "quickLookFastStart": {
+    "action": "QuickLookFastStart",
+    "test": "tests/quicklook_fast_start",
+    "coverage": "toggle on and off, restore saved preference, real idle worker, tray shutdown and hidden windows"
+  },
   "policy": {
     "requireEveryRegisteredCommand": true,
     "requireEveryDefaultShortcut": true,
@@ -63,10 +68,10 @@
       "shortcutTest": "player-smoke:Alt+O; in-out:clear keys"
     },
     "playback.setSpeed": {
-      "test": "player-smoke:Playback speed control; state-switch:Speed preference survives media switch; Speed multiplier follows new media rate"
+      "test": "playback-interaction:Playback speed control; state-switch:Speed preference survives media switch; Speed multiplier follows new media rate"
     },
     "playback.loop": {
-      "test": "player-smoke:Playback loop control; state-switch:Loop preference survives media switch; Controls share service loop state"
+      "test": "playback-interaction:Playback loop control; state-switch:Loop preference survives media switch; Controls share service loop state"
     },
     "audio.toggleMute": {
       "test": "player-smoke:M",
@@ -81,7 +86,7 @@
       "shortcutTest": "playback-interaction:Up Down volume shortcuts and bounds; text input, popup and other window isolation"
     },
     "audio.openVolume": {
-      "test": "player-smoke:Playback volume control"
+      "test": "playback-interaction:Playback volume control"
     },
     "view.fitToWindow": {
       "test": "player-smoke:F",
@@ -104,14 +109,14 @@
       "shortcutTest": "player-smoke:F11; Fullscreen custom shortcut; Fullscreen repeat key guard; Fullscreen foreign-window isolation; Fullscreen Space pauses and resumes playback; Fullscreen playback shortcut respects text input; Fullscreen playback custom and cleared shortcut"
     },
     "translation.toggle": {
-      "test": "player-smoke:Translation toggle",
-      "shortcutTest": "player-smoke:Ctrl+Shift+T"
+      "test": "playback-interaction:Translation toggle; Translation bar menu and shortcut remain synchronized",
+      "shortcutTest": "playback-interaction:Translation toggle Ctrl+Shift+T"
     },
     "translation.mode": {
-      "test": "player-smoke:Translation mode control"
+      "test": "playback-interaction:Translation mode control"
     },
     "annotation.create": {
-      "test": "player-smoke:Annotation create"
+      "test": "playback-interaction:Annotation create; Review panel adds and edits exactly once; Review card click selects and seeks to the annotated frame; Review cards update immediately after edit and delete"
     },
     "annotation.delete": {
       "test": "player-smoke:Delete shortcut",
@@ -185,11 +190,8 @@
       "test": "player-smoke:Ctrl+Shift+C",
       "shortcutTest": "player-smoke:Ctrl+Shift+C"
     },
-    "codex.captureFrame": {
-      "test": "player-smoke:Codex frame capture"
-    },
-    "codex.browserSnapshot": {
-      "test": "test_codex_owner_split_contracts.py"
+    "view.captureFrame": {
+      "test": "playback-interaction:Frame capture"
     },
     "export.render": {
       "test": "test_export.py+test_export_h264.py+test_export_h265.py+test_export_prores.py+test_export_exr.py; test_export_sequence_contract.py:relative ranges, named EXR channels, annotation positions, first-frame reuse, failure cleanup"
@@ -201,23 +203,24 @@
       "test": "recording-smoke:prefilled MP4 save filename, folder-to-filename suggestion, suffix completion, custom filename/cancel/existing-file/busy-state guards and hidden save picker capture; lazy panel, actual OBS properties, native/720p/1080p/2K/4K/8K and 24/25/30/50/60/90/120 FPS controls, old component rejection, actual encoded FPS and skipped frame statistics, synthetic start/pause/resume/gain/mute/stop, MP4 probe, recovery and deferred close; tests/test_recording_ui.py; tests/test_recording_helper.py:real native pixels and 2K/4K/8K120 output"
     },
     "workspace.save": {
-      "test": "player-smoke:Workspace save"
+      "test": "playback-interaction:Workspace save"
     },
     "workspace.reset": {
-      "test": "player-smoke:Workspace reset"
+      "test": "playback-interaction:Workspace reset"
     },
     "ocio.enable": {
-      "test": "player-smoke:OCIO enable; state-switch:EXR delayed callback respects media switch; EXR close invalidates delayed callback; Video color unaffected by stale EXR state"
+      "test": "playback-interaction:OCIO enable; state-switch:EXR delayed callback respects media switch; EXR close invalidates delayed callback; Video color unaffected by stale EXR state"
     },
     "ocio.alpha": {
-      "test": "player-smoke:OCIO alpha"
+      "test": "playback-interaction:OCIO alpha"
     },
     "ocio.settings": {
-      "test": "test_plugin_lifecycle_contracts.py"
+      "test": "playback-interaction:OCIO settings dialog; test_plugin_lifecycle_contracts.py"
     }
   },
   "featureTests": {
-    "settings.actualDecodeBackend": "player-smoke:Settings requested decoder and verified software backend; test_hardware_decode_state.py",
+    "settings.actualDecodeBackend": "player-smoke:Decoder menu and settings agree on supported requests; test_hardware_decode_state.py; playback-interaction:HEVC decoder policy follows the selected preference",
+    "annotation.responsiveToolbar": "playback-interaction:Review toolbar controls stay reachable across splitter widths; test_annotation_responsive.py",
     "settings.thumbnailDiskCache": "player-smoke:Settings disk thumbnail location quota usage and clear; test_thumbnail_disk_cache.py:real quota/LRU, leases, unknown namespace, junction, source preservation, actual controls and close",
     "playlist.otioReadiness": "test_playlist_async_contract.py:pending and failed rows preserve existing output; real OTIO duration/rate; unknown FPS persistence and confirmed metadata supersedes older probe",
     "timeline.inOutVisibility": "tests/run_in_out_regression.py; in-out:values visible for subpixel range; timeline screenshot; cleared label; close clears values",

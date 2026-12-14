@@ -14,6 +14,8 @@
 #include "ocio/OcioManager.h"
 
 #include <QTimer>
+#include <QtConcurrentRun>
+#include <utility>
 #include <QTimerEvent>
 #include <QCoreApplication>
 #include <QCryptographicHash>
@@ -69,6 +71,46 @@ constexpr int kUiTickIntervalActiveMs = 16;
 constexpr int kUiTickIntervalPausedMs = 50;
 constexpr int kUiTickIntervalIdleMs = 100;
 
+#if CGPLAY_HAS_TLRENDER && CGPLAY_HAS_FTK
+struct PlayerConfiguration {
+    tl::PlayerOptions options;
+    float normalAudioGB = 0.F;
+    bool primeCache = false;
+};
+
+PlayerConfiguration playerConfiguration(const std::shared_ptr<tl::Timeline>& timeline,
+    const std::shared_ptr<CacheManager>& cache, bool preparedForStartup)
+{
+    PlayerConfiguration config;
+    auto& pOpts = config.options;
+    if (cache) {
+        size_t ramGB = cache->ramCacheSizeGB();
+        pOpts.cache.videoGB = static_cast<float>(ramGB);
+
+        // videoRequestMax has no runtime setter in this tlRender API.
+        // The settings UI explicitly says this limit applies on reopen.
+        pOpts.videoRequestMax = std::max<size_t>(1, cache->readAheadFrames());
+    }
+
+    const auto& ioInfo = timeline->getIOInfo();
+    config.primeCache = preparedForStartup && cache && !ioInfo.video.empty() &&
+        ioInfo.video.front().getByteCount() >= 8 * 1024 * 1024;
+    config.normalAudioGB = pOpts.cache.audioGB;
+    if (config.primeCache) {
+        // Decode a short playable lead before filling a multi-gigabyte review cache.
+        constexpr double bytesPerGB = 1024.0 * 1024.0 * 1024.0;
+        const double frameGB = ioInfo.video.front().getByteCount() / bytesPerGB;
+        pOpts.cache.videoGB = std::min(pOpts.cache.videoGB, static_cast<float>((ioInfo.video.front().size.w > 4096 ? 16 : 8) * frameGB));
+        if (ioInfo.audio.sampleRate > 0 && ioInfo.audio.getByteCount() > 0) {
+            const double secondGB = ioInfo.audio.sampleRate * ioInfo.audio.getByteCount() / bytesPerGB;
+            pOpts.cache.audioGB = std::min(config.normalAudioGB, static_cast<float>(3 * secondGB));
+        }
+    }
+
+    return config;
+}
+#endif
+
 bool isVpFamilyCodec(const QString& value)
 {
     static const QStringList codecs{
@@ -89,6 +131,13 @@ bool isAv1Codec(const QString& value)
 }
 
 #if CGPLAY_HAS_TLRENDER
+void configureVideoThreads(tl::Options& options, const QString& codec)
+{
+    // Frame-threaded HEVC must fill its thread pipeline before outputting frame one.
+    if (codec.compare(QStringLiteral("hevc"), Qt::CaseInsensitive) == 0 && QThread::idealThreadCount() > 16)
+        options.ioOptions["FFmpeg/ThreadCount"] = "8";
+}
+
 ftk::Path nativePlaybackPath(const std::shared_ptr<ftk::Context>& context,
     const QString& fileName, const tl::Options& options)
 {
@@ -419,6 +468,13 @@ struct PlaybackController::Private
     PlaybackServiceSignals* signalProxy = nullptr;
 
 #if CGPLAY_HAS_TLRENDER
+    QString startupVideoPath;
+    bool startupHardware = false;
+    QDateTime startupModified;
+    qint64 startupSize = 0;
+    QFuture<std::shared_ptr<tl::Timeline>> startupTimeline;
+    std::shared_ptr<tl::Player> primedPlayer;
+    tl::PlayerOptions primedOptions;
     std::shared_ptr<tl::Player> player;
     std::shared_ptr<ftk::Observer<tl::PlayerCacheInfo> > cacheInfoObserver;
 #endif
@@ -429,6 +485,7 @@ struct PlaybackController::Private
 #endif
 
     QString currentPath;
+    bool hardwareRequested = false;
     QPointer<JobHandle> transcodeJob;
     quint64 openGeneration = 0;
 
@@ -638,6 +695,68 @@ void PlaybackController::_updateTimerCadence(bool force)
 }
 
 // ─── File I/O ────────────────────────────────────────────────────────────────
+bool PlaybackController::startupVideoReady() const
+{
+#if CGPLAY_HAS_TLRENDER && CGPLAY_HAS_FTK
+    return !_p->startupVideoPath.isEmpty() && _p->startupTimeline.isFinished() &&
+        static_cast<bool>(_p->startupTimeline.result());
+#else
+    return false;
+#endif
+}
+
+void PlaybackController::primeStartupPlayer()
+{
+#if CGPLAY_HAS_TLRENDER && CGPLAY_HAS_FTK
+    if (!startupVideoReady() || _p->primedPlayer) return;
+    const auto timeline = _p->startupTimeline.result();
+    try {
+        const auto config = playerConfiguration(timeline, _p->cache, true);
+        _p->primedOptions = config.options;
+        _p->primedPlayer = tl::Player::create(_p->context, timeline, config.options);
+    } catch (const std::exception&) {
+        // The regular open path retries and reports decoder errors.
+    }
+#endif
+}
+
+void PlaybackController::prepareStartupVideo(
+    const QString& path, const QString& codecHint, int width, int height, bool tryHardware)
+{
+#if CGPLAY_HAS_TLRENDER && CGPLAY_HAS_FTK
+    if (codecHint != QStringLiteral("h264") && codecHint != QStringLiteral("hevc")) return;
+    _p->startupVideoPath = path;
+    const QFileInfo file(path);
+    _p->startupModified = file.lastModified();
+    _p->startupSize = file.size();
+    tl::Options options;
+    configureVideoThreads(options, codecHint);
+    _p->startupHardware = tryHardware;
+    if (tryHardware) options.ioOptions["FFmpeg/HWAccel"] = "1";
+    // Deep frame-thread queues delay the first decoded image. Keep a smaller
+    // queue for common movie sizes, leaving higher resolutions their full budget.
+    if (QThread::idealThreadCount() > 16 && width > 0 && height > 0 &&
+        qint64(width) * height <= 4096LL * 2160) {
+        options.ioOptions["FFmpeg/ThreadCount"] = "4";
+    }
+    const auto nativePath = nativePlaybackPath(_p->context, path, options);
+    _p->startupTimeline = QtConcurrent::run([context = _p->context, nativePath, options] {
+        try {
+            return tl::Timeline::create(context, nativePath, options);
+        } catch (const std::exception&) {
+            // Let the ordinary open path retry and report the native decoder error.
+            return std::shared_ptr<tl::Timeline>{};
+        }
+    });
+#else
+    Q_UNUSED(path);
+    Q_UNUSED(codecHint);
+    Q_UNUSED(width);
+    Q_UNUSED(height);
+    Q_UNUSED(tryHardware);
+#endif
+}
+
 void PlaybackController::openFile(const QString& path)
 {
     openFile(path, 0.0);
@@ -651,7 +770,8 @@ void PlaybackController::openFile(const QString& path, double sequenceFpsOverrid
 void PlaybackController::openFile(
     const QString& path,
     double sequenceFpsOverride,
-    const QString& codecHint)
+    const QString& codecHint,
+    bool tryHardware)
 {
     if (path.isEmpty()) return;
 
@@ -669,8 +789,10 @@ void PlaybackController::openFile(
     ++_p->openGeneration;
     _destroyPlayer();
     _resetMediaState();
-    _createPlayer(path, sequenceFpsOverride, {}, codecHint);
+    _createPlayer(path, sequenceFpsOverride, {}, codecHint, tryHardware);
 }
+
+bool PlaybackController::hardwareDecodeRequested() const { return _p->hardwareRequested; }
 
 void PlaybackController::closeFile()
 {
@@ -716,25 +838,14 @@ void PlaybackController::_createPlayer(
     const QString& path,
     double sequenceFpsOverride,
     const QString& logicalPath,
-    const QString& codecHint)
+    const QString& codecHint,
+    bool tryHardware)
 {
     const QString sourcePath = logicalPath.isEmpty() ? path : logicalPath;
     _p->currentPath = sourcePath;
 
 #if CGPLAY_HAS_TLRENDER && CGPLAY_HAS_FTK
     auto openWithTlRender = [&](const QString& mediaPath) -> bool {
-        // Build player options
-        tl::PlayerOptions pOpts;
-
-        if (_p->cache) {
-            size_t ramGB = _p->cache->ramCacheSizeGB();
-            pOpts.cache.videoGB = static_cast<float>(ramGB);
-
-            // videoRequestMax has no runtime setter in this tlRender API.
-            // The settings UI explicitly says this limit applies on reopen.
-            pOpts.videoRequestMax = std::max<size_t>(1, _p->cache->readAheadFrames());
-        }
-
         // Create timeline (like DJV)
         tl::Options tlOpts;
         if (sequenceFpsOverride > 0.0) {
@@ -743,6 +854,8 @@ void PlaybackController::_createPlayer(
             tlOpts.ioOptions["SeqIO/SpeedOverride"] = QString::number(sequenceFpsOverride, 'g', 17).toStdString();
 #endif
         }
+        configureVideoThreads(tlOpts, codecHint);
+        if (tryHardware) tlOpts.ioOptions["FFmpeg/HWAccel"] = "1";
         const bool hintedVpFamily = isVpFamilyCodec(codecHint);
         const bool hintedAv1 = isAv1Codec(codecHint);
         if (hintedVpFamily) {
@@ -753,8 +866,32 @@ void PlaybackController::_createPlayer(
             tlOpts.ioOptions["FFmpeg/YUVToRGB"] = "1";
             tlOpts.ioOptions["FFmpeg/ThreadCount"] = "4";
         }
-        auto timeline = tl::Timeline::create(
-            _p->context, nativePlaybackPath(_p->context, mediaPath, tlOpts), tlOpts);
+        std::shared_ptr<tl::Timeline> timeline;
+        if (!_p->startupVideoPath.isEmpty()) {
+            const QString preparedPath = std::exchange(_p->startupVideoPath, {});
+            auto prepared = std::exchange(_p->startupTimeline, {});
+            const QFileInfo file(mediaPath);
+            if (mediaPath == preparedPath && sequenceFpsOverride == 0.0 && tryHardware == _p->startupHardware &&
+                file.size() == _p->startupSize && file.lastModified() == _p->startupModified) {
+                timeline = prepared.result();
+            }
+        }
+        const bool preparedForStartup = static_cast<bool>(timeline);
+        // The reader can fall back at the first frame. Also retry a device
+        // that rejects the stream while constructing the timeline itself.
+        if (!timeline && tryHardware) {
+            try {
+                timeline = tl::Timeline::create(_p->context, nativePlaybackPath(_p->context, mediaPath, tlOpts), tlOpts);
+            } catch (const std::exception& e) {
+                qWarning() << "[PlaybackController] Retrying with software decoding:" << e.what();
+            }
+            if (!timeline) {
+                tryHardware = false;
+                tlOpts.ioOptions.erase("FFmpeg/HWAccel");
+            }
+        }
+        if (!timeline)
+            timeline = tl::Timeline::create(_p->context, nativePlaybackPath(_p->context, mediaPath, tlOpts), tlOpts);
 
         if (!timeline) {
             qCritical() << "[PlaybackController] Timeline::create returned null for:"
@@ -792,8 +929,13 @@ void PlaybackController::_createPlayer(
             }
         }
 
-        // Create player directly (like DJV — no Qt wrapper)
-        auto player = tl::Player::create(_p->context, timeline, pOpts);
+        const auto config = playerConfiguration(timeline, _p->cache, preparedForStartup);
+        const auto normalAudioGB = config.normalAudioGB;
+        const bool primeCache = config.primeCache;
+        auto player = std::exchange(_p->primedPlayer, {});
+        if (!player || player->getTimeline() != timeline || !(_p->primedOptions == config.options)) {
+            player = tl::Player::create(_p->context, timeline, config.options);
+        }
 
         if (!player) {
             qCritical() << "[PlaybackController] Player::create returned null for:" << mediaPath;
@@ -811,13 +953,44 @@ void PlaybackController::_createPlayer(
         }
 
         _p->player = player;
+        _p->hardwareRequested = tryHardware;
         player->setVolume(_p->volume);
         player->setMute(_p->muted);
         if (_p->cache) {
             _p->cache->onCacheInfoChanged(0.0f, 0.0f);
         }
         _connectPlayer();
-        _applyCacheOptions(); // the actual media rate is now available
+        if (primeCache) {
+            auto* growth = new QTimer(this);
+            growth->setSingleShot(true);
+            const bool gradual = timeline->getIOInfo().video.front().size.w <= 4096;
+            connect(growth, &QTimer::timeout, this, [this, growth, gradual, generation = _p->openGeneration, normalAudioGB] {
+                if (generation != _p->openGeneration || !_p->player) {
+                    growth->deleteLater();
+                    return;
+                }
+                auto options = _p->player->getCacheOptions();
+                options.audioGB = normalAudioGB;
+                // A jump to the full review cache can queue several gigabytes
+                // of decoding while a second 4K window is opening.
+                const float target = static_cast<float>(_p->cache->ramCacheSizeGB());
+                if (gradual && options.videoGB + 0.25F < target) {
+                    options.videoGB += 0.25F;
+                    _p->player->setCacheOptions(options);
+                    growth->start(500);
+                    return;
+                }
+                _p->player->setCacheOptions(options);
+                _applyCacheOptions();
+                growth->deleteLater();
+                if (QCoreApplication::instance()->property("cgplay.overlayDebug").toBool())
+                    qInfo() << "[StartupCache] Restored video GB" << _p->player->getCacheOptions().videoGB
+                            << "audio GB" << _p->player->getCacheOptions().audioGB;
+            });
+            growth->start(2000);
+        } else {
+            _applyCacheOptions();
+        }
         _applyPlaybackOptions();
 
         Q_EMIT fileOpened(sourcePath);
@@ -922,6 +1095,7 @@ void PlaybackController::_createPlayer(
 
 void PlaybackController::_destroyPlayer()
 {
+    _p->hardwareRequested = false;
 #if CGPLAY_HAS_TLRENDER
     _p->cacheInfoObserver.reset();
     if (_p->player) {

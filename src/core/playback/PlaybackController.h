@@ -29,9 +29,15 @@ public:
     PlaybackServiceSignals* signalProxy() const override;
 
     // ── File I/O ──────────────────────────────────────────────────────────────
+    bool startupVideoReady() const;
+    void primeStartupPlayer();
+    void prepareStartupVideo(const QString& path, const QString& codecHint, int width, int height,
+                             bool tryHardware = false);
     void openFile(const QString& path) override;
     void openFile(const QString& path, double sequenceFpsOverride) override;
-    void openFile(const QString& path, double sequenceFpsOverride, const QString& codecHint);
+    void openFile(const QString& path, double sequenceFpsOverride, const QString& codecHint,
+                  bool tryHardware = false);
+    bool hardwareDecodeRequested() const;
     void closeFile() override;
     QString currentPath() const override;
 
@@ -152,7 +158,8 @@ private:
         const QString& path,
         double sequenceFpsOverride = 0.0,
         const QString& logicalPath = {},
-        const QString& codecHint = {});
+        const QString& codecHint = {},
+        bool tryHardware = false);
     void _destroyPlayer();
     void _resetMediaState();
     void _applyPlaybackOptions();

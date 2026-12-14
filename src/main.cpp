@@ -13,8 +13,15 @@
 #include <cstdio>
 #include <cstring>
 
+#ifdef Q_OS_WIN
+namespace cgplay { bool forwardExplorerVideo(); }
+#endif
+
 int main(int argc, char* argv[])
 {
+#ifdef Q_OS_WIN
+    if (argc == 2 && cgplay::forwardExplorerVideo()) return 0;
+#endif
     bool deployDefaultAssociations = false;
     bool removeDefaultAssociations = false;
     for (int i = 1; i < argc; ++i) {
@@ -61,6 +68,7 @@ int main(int argc, char* argv[])
 
     // ── Application ───────────────────────────────────────────────────────────
     cgplay::Application app(argc, argv);
+    if (app.property("cgplay.startupHandled").toBool()) return 0;
     if (startupTiming) {
         std::fprintf(stderr, "[StartupTiming] {\"scope\":\"process\",\"stage\":\"applicationConstructed\",\"elapsedMs\":%lld}\n",
             static_cast<long long>(startupTimer.elapsed()));

@@ -5,7 +5,7 @@
 #include <QPainter>
 #include <QPainterPath>
 #include <QGridLayout>
-#include <QHBoxLayout>
+#include <QResizeEvent>
 #include <QLabel>
 #include <QPushButton>
 #include <QVBoxLayout>
@@ -13,6 +13,28 @@
 namespace cgplay {
 
 namespace {
+
+// Keep existing buttons (including their check state, focus and signals) when
+// the splitter moves. Only reflow at a column or button-size transition.
+void fitGrid(QGridLayout* grid, const QVector<QPushButton*>& buttons,
+             int width, int size, int minSize, int spacing)
+{
+    const int count = int(buttons.size());
+    const bool wide = width >= count * size + (count - 1) * spacing;
+    const int gap = wide ? spacing : 4;
+    const int capacity = (width + gap) / (minSize + gap);
+    const int columns = capacity >= count ? count : qBound(1, capacity, 4);
+    const int side = qBound(minSize, (width - (columns - 1) * gap) / columns, size);
+    if (grid->count() == count && grid->spacing() == gap && grid->itemAtPosition(0, columns - 1) &&
+        !grid->itemAtPosition(0, columns) && buttons.first()->width() == side)
+        return;
+    while (auto* item = grid->takeAt(0)) delete item;
+    grid->setSpacing(gap);
+    for (int i = 0; i < count; ++i) {
+        buttons[i]->setFixedSize(side, side);
+        grid->addWidget(buttons[i], i / columns, i % columns);
+    }
+}
 
 QColor themeColor(const char* property, const QColor& fallback)
 {
@@ -104,6 +126,7 @@ const QVector<QColor> AnnotationToolbar::kColorPresets = {
 AnnotationToolbar::AnnotationToolbar(QWidget* parent)
     : QWidget(parent)
 {
+    setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
     auto* root = new QVBoxLayout(this);
     root->setContentsMargins(0, 0, 0, 0);
     root->setSpacing(8);
@@ -130,23 +153,21 @@ AnnotationToolbar::AnnotationToolbar(QWidget* parent)
         QStringLiteral("点标记")
     };
 
-    auto* toolGrid = new QGridLayout();
-    toolGrid->setContentsMargins(0, 0, 0, 0);
-    toolGrid->setHorizontalSpacing(6);
-    toolGrid->setVerticalSpacing(6);
+    _toolGrid = new QGridLayout();
+    _toolGrid->setContentsMargins(0, 0, 0, 0);
+    _toolGrid->setAlignment(Qt::AlignLeft);
 
     for (int i = 0; i <= Point; ++i) {
         auto* button = makeToolButton(i, toolTips[i]);
         connect(button, &QPushButton::clicked, this, [this, i] { _onToolClicked(i); });
         _buttons.append(button);
-        toolGrid->addWidget(button, 0, i);
     }
     _buttons[0]->setChecked(true);
-    root->addLayout(toolGrid);
+    root->addLayout(_toolGrid);
 
-    auto* colorRow = new QHBoxLayout();
-    colorRow->setContentsMargins(0, 0, 0, 0);
-    colorRow->setSpacing(5);
+    _colorGrid = new QGridLayout();
+    _colorGrid->setContentsMargins(0, 0, 0, 0);
+    _colorGrid->setAlignment(Qt::AlignLeft);
 
     QVector<QPushButton*> swatches;
     for (const auto& color : kColorPresets) {
@@ -157,7 +178,6 @@ AnnotationToolbar::AnnotationToolbar(QWidget* parent)
         swatch->setProperty("cgplay.annotationSwatch", color);
         connect(swatch, &QPushButton::clicked, this, [this, color] { setColor(color); });
         swatches.append(swatch);
-        colorRow->addWidget(swatch);
     }
 
     auto* customButton = new QPushButton("+", this);
@@ -165,14 +185,15 @@ AnnotationToolbar::AnnotationToolbar(QWidget* parent)
     customButton->setToolTip(QStringLiteral("自定义颜色"));
     customButton->setCursor(Qt::PointingHandCursor);
     connect(customButton, &QPushButton::clicked, this, &AnnotationToolbar::_pickColor);
-    colorRow->addWidget(customButton);
+    _colors = swatches;
+    _colors.append(customButton);
 
     _colorIndicator = new QLabel(this);
     _colorIndicator->setFixedSize(0, 0);
     _colorIndicator->hide();
-    colorRow->addWidget(_colorIndicator);
-    colorRow->addStretch();
-    root->addLayout(colorRow);
+    root->addLayout(_colorGrid);
+    fitGrid(_toolGrid, _buttons, width(), 32, 25, 6);
+    fitGrid(_colorGrid, _colors, width(), 24, 21, 5);
 
     _updateColorIndicator();
     setStyleSheet("background:transparent;");
@@ -187,7 +208,7 @@ AnnotationToolbar::AnnotationToolbar(QWidget* parent)
         const QColor hover = blendColor(accent, button, 18);
         const QColor checked = blendColor(accent, button, 28);
         const QString toolStyle = QStringLiteral(
-            "QPushButton{background:%1;color:%2;border:1px solid %3;border-radius:8px;}"
+            "QPushButton{background:%1;color:%2;border:1px solid %3;border-radius:8px;padding:0;}"
             "QPushButton:hover{background:%4;color:%5;border-color:%6;}"
             "QPushButton:checked{background:%7;color:%8;border-color:%8;}")
             .arg(cssColor(button, 170), cssColor(blendColor(text, panel, 68)), cssColor(border),
@@ -205,7 +226,7 @@ AnnotationToolbar::AnnotationToolbar(QWidget* parent)
                 .arg(cssColor(swatchColor), cssColor(border), cssColor(text)));
         }
         customButton->setStyleSheet(QStringLiteral(
-            "QPushButton{background:%1;color:%2;border:1px solid %3;border-radius:6px;font-size:12px;font-weight:700;}"
+            "QPushButton{background:%1;color:%2;border:1px solid %3;border-radius:6px;padding:0;font-size:12px;font-weight:700;}"
             "QPushButton:hover{border-color:%4;color:%4;}")
             .arg(cssColor(panel), cssColor(text), cssColor(border), cssColor(accent)));
         _updateColorIndicator();
@@ -213,6 +234,14 @@ AnnotationToolbar::AnnotationToolbar(QWidget* parent)
     applyRuntimeTheme();
     if (qApp) connect(qApp, &QApplication::paletteChanged, this,
                       [applyRuntimeTheme](const QPalette&) { applyRuntimeTheme(); });
+}
+
+void AnnotationToolbar::resizeEvent(QResizeEvent* event)
+{
+    QWidget::resizeEvent(event);
+    const int w = event->size().width();
+    fitGrid(_toolGrid, _buttons, w, 32, 25, 6);
+    fitGrid(_colorGrid, _colors, w, 24, 21, 5);
 }
 
 void AnnotationToolbar::setTool(Tool tool)

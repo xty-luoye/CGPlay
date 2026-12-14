@@ -593,7 +593,6 @@ QWidget* AnnotationPlugin::_createToolbarWidget(QObject* parent) const
     }
 
     auto* toolbar = new AnnotationToolbar(qobject_cast<QWidget*>(parent));
-    toolbar->setFixedHeight(98);
     toolbar->setObjectName(QStringLiteral("AnnotationToolbar"));
     self->_connectToolbarSignals(toolbar);
     _toolbar = toolbar;
@@ -632,6 +631,7 @@ void AnnotationPlugin::_connectToolbarSignals(AnnotationToolbar* toolbar)
         return;
     }
 
+    toolbar->setProperty("cgplay.annotationActionsBound", true);
     QObject::connect(toolbar, &AnnotationToolbar::toolChanged, toolbar, [this](int tool, QColor color) {
         _currentColor = color;
         setTool(tool);
@@ -651,6 +651,7 @@ void AnnotationPlugin::_connectPanelSignals(ReviewPanel* panel)
         return;
     }
 
+    panel->setProperty("cgplay.annotationActionsBound", true);
     QObject::connect(panel, &ReviewPanel::jumpToFrame, panel, [this](int frame) {
         if (auto* playback = ServiceLocator::getService<IPlaybackService>()) {
             playback->seekToFrame(frame);
@@ -663,7 +664,7 @@ void AnnotationPlugin::_connectPanelSignals(ReviewPanel* panel)
         removeAnnotation(id);
     });
     QObject::connect(panel, &ReviewPanel::annotationCommentEdited, panel, [this](const QString& id, const QString& text) mutable {
-        updateAnnotationComment(id, text);
+        if (updateAnnotationComment(id, text)) selectAnnotation(id);
     });
     QObject::connect(panel, &ReviewPanel::createNoteRequested, panel, [this](const QString& text) mutable {
         createNote(text);

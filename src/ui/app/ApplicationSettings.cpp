@@ -1075,9 +1075,8 @@ void MainWindow::_installSettingsWidgets(ReviewPanel* panel)
             QStringLiteral("cgplayAppearanceHost"), QStringLiteral("cgplayTopBarSurface"),
             QStringLiteral("cgplayPlaylistSurface"), QStringLiteral("ReviewPanel"),
             QStringLiteral("cgplayViewerShell"), QStringLiteral("cgplayTimelineSurface"),
-            QStringLiteral("cgplayPlaybackBarSurface"), QStringLiteral("CodexAgentWorkspace"),
-            QStringLiteral("AIAgentWorkspace"), QStringLiteral("AIAgentWorkspaceDock"),
-            QStringLiteral("CodexAgentWorkspaceDock")};
+            QStringLiteral("cgplayPlaybackBarSurface"),
+            QStringLiteral("AIAgentWorkspace"), QStringLiteral("AIAgentWorkspaceDock")};
         for (QWidget* topLevel : qApp->topLevelWidgets()) {
             if (!topLevel) continue;
             if (surfaceNames.contains(topLevel->objectName())) topLevel->update();
@@ -1247,7 +1246,7 @@ void MainWindow::_installSettingsWidgets(ReviewPanel* panel)
     auto* layoutForm = new QFormLayout(layoutGroup);
     auto* layoutPreset = new QComboBox(layoutGroup);
     layoutPreset->addItems({QStringLiteral("默认审片"), QStringLiteral("全屏观看"),
-                            QStringLiteral("字幕翻译"), QStringLiteral("Codex 工作台"),
+                            QStringLiteral("字幕翻译"),
                             QStringLiteral("双屏审片"), QStringLiteral("自定义布局")});
     const QString savedPreset = _p->userSettings ? _p->userSettings->value(QStringLiteral("workspace/preset"), QStringLiteral("默认审片")).toString() : QStringLiteral("默认审片");
     layoutPreset->setCurrentText(savedPreset); layoutForm->addRow(QStringLiteral("布局预设"), layoutPreset);
@@ -1280,13 +1279,6 @@ void MainWindow::_installSettingsWidgets(ReviewPanel* panel)
         return sizes;
     };
     const auto applyWorkspaceExtras = [this](const QJsonObject& object) {
-        const QJsonObject codex = object.value(QStringLiteral("panels")).toObject()
-            .value(QStringLiteral("codex")).toObject();
-        if (codex.contains(QStringLiteral("visible"))) {
-            if (auto* dock = findChild<QDockWidget*>(QStringLiteral("CodexAgentWorkspaceDock"))) {
-                dock->setVisible(codex.value(QStringLiteral("visible")).toBool());
-            }
-        }
         if (object.contains(QStringLiteral("translationEnabled")) && _p->translationToggleAction) {
             _p->translationToggleAction->setChecked(object.value(QStringLiteral("translationEnabled")).toBool());
         }
@@ -1317,36 +1309,25 @@ void MainWindow::_installSettingsWidgets(ReviewPanel* panel)
             // has saved a JSON file for them.  Previously selecting one of
             // these entries silently did nothing and left the prior layout
             // in place, which made the editor appear broken after restart.
-            QDockWidget* codexDock = findChild<QDockWidget*>(QStringLiteral("CodexAgentWorkspaceDock"));
             const bool secondaryRequested = preset == QStringLiteral("双屏审片");
             const bool translationRequested = preset == QStringLiteral("字幕翻译");
             if (preset == QStringLiteral("默认审片")) {
                 _p->leftVisible = true;
                 _p->rightVisible = true;
-                if (codexDock) codexDock->show();
             } else if (preset == QStringLiteral("双屏审片")) {
                 _p->leftVisible = true;
                 _p->rightVisible = true;
-                if (codexDock) codexDock->hide();
             } else if (preset == QStringLiteral("全屏观看")) {
                 _p->leftVisible = false;
                 _p->rightVisible = false;
-                if (codexDock) codexDock->hide();
-            } else if (preset == QStringLiteral("Codex 工作台")) {
-                _p->leftVisible = false;
-                _p->rightVisible = false;
-                if (codexDock) { codexDock->show(); codexDock->raise(); }
             } else if (preset == QStringLiteral("字幕翻译")) {
                 _p->leftVisible = false;
                 _p->rightVisible = false;
-                if (codexDock) codexDock->hide();
             } else {
                 return;
             }
             QJsonObject extras{{QStringLiteral("translationEnabled"), translationRequested},
                                {QStringLiteral("secondaryWindow"), secondaryRequested}};
-            extras.insert(QStringLiteral("panels"), QJsonObject{
-                {QStringLiteral("codex"), QJsonObject{{QStringLiteral("visible"), codexDock && codexDock->isVisible()}}}});
             applyWorkspaceExtras(extras);
             _applyAdaptiveSidePanelLayout(true);
             return;
@@ -1381,9 +1362,6 @@ void MainWindow::_installSettingsWidgets(ReviewPanel* panel)
         QJsonObject panels;
         panels.insert(QStringLiteral("playlist"), QJsonObject{{QStringLiteral("visible"), _p->leftVisible}, {QStringLiteral("area"), QStringLiteral("left")}, {QStringLiteral("size"), _p->playlist && _p->playlist->width() > 0 ? _p->playlist->width() : _p->lastLeftPanelWidth}});
         panels.insert(QStringLiteral("review"), QJsonObject{{QStringLiteral("visible"), _p->rightVisible}, {QStringLiteral("area"), QStringLiteral("right")}, {QStringLiteral("size"), _p->reviewPanel && _p->reviewPanel->width() > 0 ? _p->reviewPanel->width() : _p->lastRightPanelWidth}});
-        if (auto* codexDock = findChild<QDockWidget*>(QStringLiteral("CodexAgentWorkspaceDock"))) {
-            panels.insert(QStringLiteral("codex"), QJsonObject{{QStringLiteral("visible"), codexDock->isVisible()}, {QStringLiteral("area"), QStringLiteral("right")}, {QStringLiteral("size"), codexDock->width()}});
-        }
         QJsonArray sizes;
         if (_p->horzSplitter) for (const int size : _p->horzSplitter->sizes()) sizes.append(size);
         bool hasSecondaryWindow = false;
@@ -1514,11 +1492,6 @@ void MainWindow::_installSettingsWidgets(ReviewPanel* panel)
         workspacePanels.insert(QStringLiteral("review"), QJsonObject{
             {QStringLiteral("visible"), _p->rightVisible}, {QStringLiteral("area"), QStringLiteral("right")},
             {QStringLiteral("size"), _p->reviewPanel && _p->reviewPanel->width() > 0 ? _p->reviewPanel->width() : _p->lastRightPanelWidth}});
-        if (auto* codexDock = findChild<QDockWidget*>(QStringLiteral("CodexAgentWorkspaceDock"))) {
-            workspacePanels.insert(QStringLiteral("codex"), QJsonObject{
-                {QStringLiteral("visible"), codexDock->isVisible()}, {QStringLiteral("area"), QStringLiteral("right")},
-                {QStringLiteral("size"), codexDock->width()}});
-        }
         QJsonArray workspaceSizes;
         if (_p->horzSplitter) for (int size : _p->horzSplitter->sizes()) workspaceSizes.append(size);
         bool hasSecondaryWindow = false;
@@ -1951,7 +1924,7 @@ void MainWindow::_installSettingsWidgets(ReviewPanel* panel)
     auto* customName = new QLineEdit(customGroup); customName->setPlaceholderText(QStringLiteral("截图并批注"));
     auto* customIcon = new QLineEdit(customGroup); customIcon->setPlaceholderText(QStringLiteral("camera-plus"));
     auto* customGroupName = new QLineEdit(customGroup); customGroupName->setPlaceholderText(QStringLiteral("自定义按键"));
-    auto* customCommands = new QLineEdit(customGroup); customCommands->setPlaceholderText(QStringLiteral("codex.captureFrame,annotation.create"));
+    auto* customCommands = new QLineEdit(customGroup); customCommands->setPlaceholderText(QStringLiteral("view.captureFrame,annotation.create"));
     customForm->addRow(QStringLiteral("按键 ID"), customId);
     customForm->addRow(QStringLiteral("名称"), customName);
     customForm->addRow(QStringLiteral("图标"), customIcon);
@@ -2261,8 +2234,9 @@ void MainWindow::_installSettingsWidgets(ReviewPanel* panel)
     auto hw = app ? app->hwDecodeManager() : nullptr;
     for (int i = 0; i <= static_cast<int>(HwAccelType::Auto); ++i) {
         const auto type = static_cast<HwAccelType>(i);
-        hardwareCombo->addItem(type == HwAccelType::Auto ? QStringLiteral("自动（当前回退软件）") : hwAccelName(type), i);
-        if (type != HwAccelType::None) {
+        hardwareCombo->addItem(type == HwAccelType::Auto ? QStringLiteral("自动（超高清 HEVC 10 位）") :
+            type == HwAccelType::None ? QStringLiteral("软件（CPU）") : hwAccelName(type), i);
+        if (!HardwareDecodeManager::canRequest(type)) {
             auto* model = qobject_cast<QStandardItemModel*>(hardwareCombo->model());
             if (model && model->item(i)) model->item(i)->setEnabled(false);
             hardwareCombo->setItemData(i, QStringLiteral("当前播放内核尚未实现此解码路径"), Qt::ToolTipRole);
@@ -2272,11 +2246,26 @@ void MainWindow::_installSettingsWidgets(ReviewPanel* panel)
     auto* decodeStatus = new QLabel(decodeGroup);
     decodeStatus->setObjectName(QStringLiteral("hardwareDecodeStatus"));
     decodeStatus->setWordWrap(true);
-    const auto refreshDecodeStatus = [hw, decodeStatus] {
-        decodeStatus->setText(QStringLiteral("实际解码：软件（CPU）。%1")
-            .arg(hw ? hw->fallbackReason() : QStringLiteral("当前播放内核未接入硬件解码。")));
+    const auto refreshDecodeStatus = [this, hw, decodeStatus] {
+        const auto* playback = dynamic_cast<PlaybackController*>(_p->playbackCtrl.get());
+        if (playback && playback->hardwareDecodeRequested()) {
+            decodeStatus->setText(QStringLiteral("本次打开已请求硬件解码。设备不支持时自动回退到软件（CPU）。"));
+        } else {
+            decodeStatus->setText(QStringLiteral("当前使用软件（CPU）。%1").arg(hw ? hw->fallbackReason() : QString()));
+        }
     };
     refreshDecodeStatus();
+    if (hw) {
+        connect(hw.get(), &HardwareDecodeManager::hwAccelChanged, hardwareCombo,
+            [hardwareCombo, refreshDecodeStatus](HwAccelType value) {
+                hardwareCombo->setCurrentIndex(hardwareCombo->findData(static_cast<int>(value)));
+                refreshDecodeStatus();
+            });
+    }
+    if (auto* proxy = _p->playbackCtrl ? _p->playbackCtrl->signalProxy() : nullptr) {
+        connect(proxy, &PlaybackServiceSignals::fileOpened, decodeStatus, refreshDecodeStatus);
+        connect(proxy, &PlaybackServiceSignals::fileClosed, decodeStatus, refreshDecodeStatus);
+    }
     auto* ramCacheSpin = new QSpinBox(decodeGroup);
     ramCacheSpin->setObjectName(QStringLiteral("ramCacheSizeGB"));
     ramCacheSpin->setRange(1, 64);
@@ -2290,8 +2279,9 @@ void MainWindow::_installSettingsWidgets(ReviewPanel* panel)
     behindSpin->setObjectName(QStringLiteral("cacheReadBehindFrames"));
     behindSpin->setRange(0, 256);
     behindSpin->setValue(static_cast<int>(_p->cacheManager ? _p->cacheManager->readBehindFrames() : 8));
-    decodeForm->addRow(QStringLiteral("解码请求"), hardwareCombo);
-    decodeForm->addRow(QStringLiteral("当前后端"), decodeStatus);
+    hardwareCombo->setToolTip(QStringLiteral("自动模式仅为长边超过 4096 像素的 HEVC 10 位 4:2:0 视频请求硬件解码。"));
+    decodeForm->addRow(QStringLiteral("解码请求（重开生效）"), hardwareCombo);
+    decodeForm->addRow(QStringLiteral("当前解码策略"), decodeStatus);
     decodeForm->addRow(QStringLiteral("内存缓存"), ramCacheSpin);
     aheadSpin->setToolTip(QStringLiteral("限制新建播放器的并发视频请求数；当前媒体重新打开后生效。"));
     decodeForm->addRow(QStringLiteral("视频请求上限（重开生效）"), aheadSpin);

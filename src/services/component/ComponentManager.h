@@ -11,6 +11,8 @@ class QProgressDialog;
 
 namespace cgplay {
 
+class JobContext;
+
 struct ComponentSpec
 {
     QString id;
@@ -36,6 +38,7 @@ public:
     QString manifestUrl() const;
 
     bool refreshRemoteManifest(QString* error = nullptr);
+    bool refreshRemoteManifest(JobContext& context, QString* error = nullptr);
     bool hasComponent(const QString& id) const;
     QStringList componentIds() const;
     QStringList missingRequiredComponents() const;
@@ -70,6 +73,7 @@ public:
     static QString manifestCachePath();
 
 private:
+    bool _refreshRemoteManifest(JobContext* context, QString* error);
     explicit ComponentManager(QObject* parent = nullptr);
 
     bool _loadBundledManifest();

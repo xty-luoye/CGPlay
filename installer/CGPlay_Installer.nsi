@@ -1,10 +1,10 @@
 !define PRODUCT_NAME "CGPlay"
 !ifndef APP_VERSION
-  !define APP_VERSION "1.0.8.02"
+  !define APP_VERSION "1.0.8.03"
 !endif
 !define PRODUCT_VERSION "${APP_VERSION}"
 !ifndef APP_FILE_VERSION
-  !define APP_FILE_VERSION "1.0.8.2"
+  !define APP_FILE_VERSION "1.0.8.3"
 !endif
 !ifndef PACKAGE_MODE
   !define PACKAGE_MODE "full"
@@ -196,6 +196,7 @@ FunctionEnd
 Section "!CGPlay" SecMain
   SectionIn RO
   SetOutPath "$INSTDIR"
+  Delete "$INSTDIR\plugins\CGPlayCodexPlugin.dll"
   File /r "${PACKAGE_SOURCE_DIR}\*.*"
   CreateDirectory "$INSTDIR\plugins"
   CreateDirectory "$INSTDIR\runtime"

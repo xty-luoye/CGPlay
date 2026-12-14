@@ -3,6 +3,7 @@
 #include <QApplication>
 #include <QJsonObject>
 #include <QMainWindow>
+#include <QPersistentModelIndex>
 #include <QPointer>
 #include <QResizeEvent>
 #include <QShowEvent>
@@ -24,6 +25,7 @@ class IMediaService;
 class ISettingsService;
 class ViewerWidget;
 class MainWindow;
+class JobHandle;
 class SecondaryWindow;
 class PluginManager;
 class AIAgentWorkspace;
@@ -90,6 +92,9 @@ protected:
 
 private:
     void _initStyle();
+    bool _hasAutomationTask() const;
+    std::function<void()> _openPreparedVideo;
+    QString _openAfterShow;
     void _parseArgs();
     void _initComponentManager();
     void _attachViewLifecycle(ViewerWidget* viewer);
@@ -98,7 +103,6 @@ private:
     void _activateMainView();
     int _runPlaybackBenchmark();
     int _runUiCapture();
-    int _runCodexWorkbenchSmoke();
     int _runPlayerSmokeTest();
     int _runCompareExportSmoke();
     int _runRecordingSmoke();
@@ -152,8 +156,6 @@ private:
     int _captureUiDelayMs = 1200;
     int _captureUiWidth = 1500;
     int _captureUiHeight = 840;
-    bool _codexWorkbenchSmokeMode = false;
-    QString _codexWorkbenchSmokeOutput;
     bool _playerSmokeMode = false;
     QString _playerSmokeMedia;
     QString _playerSmokeOutput;
@@ -240,6 +242,16 @@ class PlaybackBar;
 class MainWindow : public QMainWindow
 {
     friend class FullscreenController;
+    friend class Application;
+    bool _openingBeforeShow = false;
+    struct MediaOpenProbe {
+        JobHandle* job;
+        std::shared_ptr<MediaInfo> info;
+    };
+    static MediaOpenProbe _startMediaProbe(QObject* owner, const QString& path, double fps);
+    void _openPlaylistItem(const QString& path);
+    void _openFile(const QString& path, const MediaOpenProbe* prepared,
+                   const QPersistentModelIndex& playlistItem = {});
     Q_OBJECT
 public:
     explicit MainWindow(std::shared_ptr<AnnotationManager> annoMgr = nullptr,
@@ -346,7 +358,8 @@ private:
     void _openFileWithMediaInfo(
         const QString& path,
         double sequenceFpsOverride,
-        const MediaInfo& mediaInfo);
+        const MediaInfo& mediaInfo,
+        const QPersistentModelIndex& playlistItem = {});
     void _toggleFullScreen();
     QJsonArray _runFullscreenSmokeChecks();
     QJsonArray _runSettingsSmokeChecks();
@@ -417,6 +430,7 @@ private:
 
     struct Private;
     std::unique_ptr<Private> _p;
+    std::unique_ptr<QObject> _pausedSeekCache;
     std::shared_ptr<AnnotationManager> _annoMgr;
     bool _annoMode = false;
 };

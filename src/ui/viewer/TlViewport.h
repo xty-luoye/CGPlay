@@ -60,6 +60,7 @@ public:
     // ── Benchmark counters (read-only instrumentation) ───────────────────
     void resetRenderStats();
     qint64 renderFrameCount() const;
+    bool hasDrawnSourceFrame() const;
     double renderStatsSeconds() const;
     double renderFps() const;
     QJsonObject benchmarkDiagnostics() const;
@@ -67,6 +68,9 @@ public:
 public Q_SLOTS:
     void setPlayer(const std::shared_ptr<tl::Player>&);
     void clearPlayer();
+    void presentInitialSourceFrame(const tl::VideoData&);
+    bool presentOpeningSourceFrame(const QString&, const tl::VideoData&);
+    void clearOpeningSourceFrame();
     void setOCIOOptions(const tl::OCIOOptions&);
     void setLUTOptions(const tl::LUTOptions&);
     void setImageOptions(const std::vector<ftk::ImageOptions>&);

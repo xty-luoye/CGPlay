@@ -749,6 +749,8 @@ QJsonObject MainWindow::runPlayerSmokeChecks(const QString& mediaPath)
         report["summary"] = makeSummary(results);
         return report;
     }
+    const QString secondVideo = qEnvironmentVariable("CGPLAY_SMOKE_OTHER_VIDEO",
+        QCoreApplication::applicationDirPath() + QStringLiteral("/../../../tests/media/4k_60fps.mp4"));
     auto addResult = [&results](const QString& name, const QString& status, const QString& message, const QJsonObject& details = {}) {
         QJsonObject item;
         item["name"] = name;
@@ -1398,7 +1400,7 @@ QJsonObject MainWindow::runPlayerSmokeChecks(const QString& mediaPath)
                   QJsonObject{ { "before", beforeAutoClear }, { "after", afterAutoClear } });
 
         if (_p->playbackCtrl) {
-            const QString compareMedia = QCoreApplication::applicationDirPath() + QStringLiteral("/../../../tests/media/4k_60fps.mp4");
+            const QString& compareMedia = secondVideo;
             if (QFileInfo::exists(compareMedia)) {
                 _p->playbackCtrl->setCompareFile(compareMedia);
                 addResult(QStringLiteral("Set compare file"), _p->playbackCtrl->hasCompare() ? QStringLiteral("PASS") : QStringLiteral("FAIL"),
@@ -1528,7 +1530,7 @@ QJsonObject MainWindow::runPlayerSmokeChecks(const QString& mediaPath)
                   QStringLiteral("playlist populated"),
                   QJsonObject{ { "count", playlistCount } });
 
-        const QString extraMedia = QCoreApplication::applicationDirPath() + QStringLiteral("/../../../tests/media/4k_60fps.mp4");
+        const QString& extraMedia = secondVideo;
         if (QFileInfo::exists(extraMedia)) {
             auto* model = _p->playlist->model();
             const QString currentBefore = _p->playbackCtrl ? _p->playbackCtrl->currentPath() : QString();

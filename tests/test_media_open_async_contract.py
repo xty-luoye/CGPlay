@@ -21,12 +21,15 @@ class MediaOpenAsyncContractTests(unittest.TestCase):
         self.assertIn("++_p->mediaProbeGeneration", source)
         self.assertIn("generation != _p->mediaProbeGeneration", source)
         self.assertIn("_p->mediaProbeJob->cancel()", source)
-        self.assertIn("_openFileWithMediaInfo(path, sequenceFpsOverride, *mediaInfo)", source)
+        self.assertIn("_openFileWithMediaInfo(path, sequenceFpsOverride, *mediaInfo, playlistItem)", source)
+        self.assertIn("fromPlaylist && !playlistItem.isValid()", source)
 
     def test_resolved_open_path_keeps_existing_compatibility_dispatch(self):
         source = (ROOT / "src/ui/app/ApplicationMedia.cpp").read_text(encoding="utf-8")
         resolved = source[source.index("void MainWindow::_openFileWithMediaInfo"):]
-        self.assertIn("playback->openFile(path, sequenceFpsOverride, mediaInfo.codecName)", resolved)
+        self.assertIn("playback->openFile(path, sequenceFpsOverride, mediaInfo.codecName, tryHardware)", resolved)
+        self.assertIn("mediaInfo.codecName, mediaInfo.pixelFormat, mediaInfo.width, mediaInfo.height", resolved)
+        self.assertIn("_p->playbackCtrl->openFile(path, sequenceFpsOverride)", resolved)
         self.assertIn("_p->timeline->setMediaPath(path)", resolved)
         self.assertIn("mediaInfo.durationSeconds", resolved)
 

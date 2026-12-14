@@ -1,4 +1,6 @@
-﻿// CGPlay TlViewport.cpp
+﻿#include <cstdio>
+#include <QCoreApplication>
+// CGPlay TlViewport.cpp
 // Bridges tl::ui::Viewport into a Qt QOpenGLWidget,
 // replicating tl::qtwidget::ContainerWidget logic.
 
@@ -7,6 +9,7 @@
 #include "core/GPUUploadQueue.h"
 
 #include <tlRender/UI/Viewport.h>
+#include <tlRender/Timeline/System.h>
 #include <tlRender/GL/Render.h>
 
 #include <ftk/GL/Init.h>
@@ -343,6 +346,11 @@ qint64 TlViewport::renderFrameCount() const
     return _p->renderFrameCount;
 }
 
+bool TlViewport::hasDrawnSourceFrame() const
+{
+    return _p->lastDrawnSourceAtNs >= 0;
+}
+
 double TlViewport::renderStatsSeconds() const
 {
     return _p->renderTimer.isValid()
@@ -438,6 +446,45 @@ void TlViewport::setPlayer(const std::shared_ptr<tl::Player>& player) {
     }
     _markInteractionActive();
 }
+void TlViewport::presentInitialSourceFrame(const tl::VideoData& frame)
+{
+#ifdef TL_UI_HAS_INITIAL_SOURCE_FRAME
+    if (_p->viewport->presentInitialSourceFrame(frame)) {
+        if (QCoreApplication::instance()->property("cgplay.overlayDebug").toBool())
+            std::fprintf(stderr, "[StartupTiming] nativeInitialSourceAccepted\n");
+        _requestUpdate("video_frame");
+    }
+#else
+    Q_UNUSED(frame);
+#endif
+}
+
+bool TlViewport::presentOpeningSourceFrame(const QString& path, const tl::VideoData& frame)
+{
+#ifdef TL_UI_HAS_OPENING_SOURCE_FRAME
+    if (!_p->player && _p->viewport->presentOpeningSourceFrame(path.toStdString(), frame)) {
+        if (QCoreApplication::instance()->property("cgplay.overlayDebug").toBool())
+            std::fprintf(stderr, "[StartupTiming] nativeOpeningSourceAccepted\n");
+        _requestUpdate("video_frame");
+        return true;
+    }
+#else
+    Q_UNUSED(path);
+    Q_UNUSED(frame);
+#endif
+    return false;
+}
+
+void TlViewport::clearOpeningSourceFrame()
+{
+#ifdef TL_UI_HAS_OPENING_SOURCE_FRAME
+    if (!_p->player && !_p->viewport->getDisplayedVideo().empty()) {
+        _p->viewport->setPlayer({});
+        _requestUpdate("clear_player");
+    }
+#endif
+}
+
 void TlViewport::clearPlayer() {
     ++_p->playerGeneration;
     _p->videoFrameObserver.reset();
@@ -625,6 +672,11 @@ void TlViewport::initializeGL()
         // v1.1: 初始化 GPU 上传队列
         _p->uploadQueue = std::make_unique<GPUUploadQueue>();
         _p->uploadQueue->initialize(this);
+        // Showing the native window initializes GL synchronously. Publish any
+        // frame decoded during that work before Qt composites the first paint.
+        if (_p->player && _p->player->getCurrentVideo().empty()) {
+            if (const auto system = ctx->getSystem<tl::System>()) system->tick();
+        }
     }
     catch (const std::exception& e) {
         if (auto ctx = _p->context.lock())
@@ -722,8 +774,13 @@ void TlViewport::paintGL()
                 _p->render->end();
                 // Diagnostic count of distinct source-A frames submitted to
                 // rendering, not paint events or physical display refreshes.
+#ifdef TL_UI_HAS_INITIAL_SOURCE_FRAME
+                {
+                    const auto& frames = _p->viewport->getDisplayedVideo();
+#else
                 if (_p->player) {
                     const auto& frames = _p->player->getCurrentVideo();
+#endif
                     if (!frames.empty() && std::any_of(frames.front().layers.begin(),
                             frames.front().layers.end(), [](const tl::VideoLayer& layer) {
                                 return static_cast<bool>(layer.image) || static_cast<bool>(layer.imageB);
@@ -737,6 +794,10 @@ void TlViewport::paintGL()
                                 _p->maxDrawnSourceGapFrom = _p->lastDrawnSourceTime;
                                 _p->maxDrawnSourceGapTo = time;
                             }
+                            if (_p->lastDrawnSourceAtNs < 0 && QCoreApplication::instance()->property("cgplay.overlayDebug").toBool()) {
+                                std::fprintf(stderr, "[StartupTiming] firstSourceFrameDrawn\n");
+                                std::fflush(stderr);
+                            }
                             _p->lastDrawnSourceAtNs = nowNs;
                             _p->lastDrawnSourceTime = time;
                             ++_p->drawnSourceFrameChanges;
@@ -746,6 +807,8 @@ void TlViewport::paintGL()
             }
         }
         catch (const std::exception& e) {
+            // Retry a failed draw on the next display tick.
+            _p->window->setDrawUpdate();
             if (auto ctx = _p->context.lock()) {
                 ctx->log(
                     "cgplay::TlViewport",
@@ -1085,6 +1148,10 @@ void TlViewport::_drawEvent(
     const ftk::Box2I& g = widget->getGeometry();
     if (!widget->isClipped() && g.w() > 0 && g.h() > 0) {
         event.render->setClipRect(drawRect);
+        // This Qt host traverses the tree itself, bypassing IWindow's
+        // recursive draw. Consume only the invalidation we are painting.
+        // A new frame or an edit during draw can still request another pass.
+        widget->setDrawUpdate(false);
         widget->drawEvent(drawRect, event);
 
         const ftk::Box2I childrenClip =

@@ -133,6 +133,12 @@ JobState JobHandle::state() const { return _state; }
 int JobHandle::progress() const { return _progress; }
 QString JobHandle::progressMessage() const { return _progressMessage; }
 
+std::optional<JobOutcome> JobHandle::readyOutcome() const
+{
+    if (!_future.isResultReadyAt(0)) return std::nullopt;
+    return _future.resultAt(0);
+}
+
 void JobHandle::cancel()
 {
     if (_context) {
@@ -204,7 +210,7 @@ JobHandle* JobRunner::start(
                 handleGuard->complete(outcome);
             }
         });
-    watcher->setFuture(QtConcurrent::run([context, worker = std::move(worker)]() mutable {
+    handle->_future = QtConcurrent::run([context, worker = std::move(worker)]() mutable {
         if (context->isCancellationRequested()) {
             return JobOutcome::canceled();
         }
@@ -222,7 +228,8 @@ JobHandle* JobRunner::start(
         } catch (...) {
             return JobOutcome::failure(QStringLiteral("exception"), QStringLiteral("Unknown job exception"));
         }
-    }));
+    });
+    watcher->setFuture(handle->_future);
     return handle;
 }
 

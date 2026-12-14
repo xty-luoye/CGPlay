@@ -33,6 +33,8 @@
 #include <QPalette>
 #include <QPaintEvent>
 #include <QPixmap>
+#include <QResizeEvent>
+#include <algorithm>
 #include <cmath>
 
 namespace cgplay {
@@ -75,6 +77,9 @@ class ShotCardDelegate : public QStyledItemDelegate
 {
 public:
     using QStyledItemDelegate::QStyledItemDelegate;
+    static constexpr int normalHeight = 88;
+    static constexpr int stackedHeight = 148;
+    static constexpr int splitMetadataHeight = stackedHeight + 16;
 
     void paint(QPainter* p, const QStyleOptionViewItem& opt, const QModelIndex& idx) const override
     {
@@ -88,7 +93,8 @@ public:
         const QColor text = themeColor(
             "cgplay.textColor",
             QApplication::palette().color(QPalette::Text));
-        const QColor secondaryText = QApplication::palette().color(QPalette::Disabled, QPalette::Text);
+        QColor secondaryText = text;
+        secondaryText.setAlpha(180);
         const QColor accent = themeColor(
             "cgplay.accentColor",
             QApplication::palette().color(QPalette::Highlight));
@@ -126,12 +132,14 @@ public:
             p->drawRoundedRect(QRect(r.left() + 1, r.top() + 1, 3, r.height() - 2), 2, 2);
         }
 
-        int thumbW = 116, thumbH = 64;
+        const bool stacked = opt.rect.height() >= stackedHeight;
+        const int thumbW = std::clamp(r.width() - 16, 1, 116);
+        const int thumbH = qRound(64. * thumbW / 116.);
 
         // ── Thumbnail ────────────────────────────────────────────────────
-        QRect thumbRect(r.x()+8, r.y()+8, thumbW, thumbH);
+        QRect thumbRect(stacked ? r.x() + (r.width() - thumbW) / 2 : r.x() + 8,
+                        r.y() + 8 + (64 - thumbH) / 2, thumbW, thumbH);
         p->setPen(QPen(QColor(255, 255, 255, 24), 1));
-        const int row = idx.row();
         QPainterPath thumbPath;
         thumbPath.addRoundedRect(thumbRect, 5, 5);
         p->save();
@@ -157,42 +165,58 @@ public:
         p->setBrush(Qt::NoBrush);
         p->drawRoundedRect(thumbRect, 5, 5);
 
-        int tx = r.x() + thumbW + 20;
+        const int tx = stacked ? r.x() + 8 : r.x() + thumbW + 20;
+        const int ty = r.y() + (stacked ? 75 : 7);
+        const int textWidth = std::max(0, r.right() - tx - 7);
 
         // ── Shot name ────────────────────────────────────────────────────
-        QFont nameFont("Segoe UI", 11);
+        QFont nameFont("Segoe UI", stacked ? 10 : 11);
         nameFont.setBold(true);
         p->setFont(nameFont);
         p->setPen(text);
         QString name = idx.data(PlaylistModel::NameRole).toString();
-        p->drawText(QRect(tx, r.y()+7, r.right()-tx-8, 21), Qt::AlignLeft|Qt::AlignVCenter,
-                    p->fontMetrics().elidedText(name, Qt::ElideRight, r.width()-tx-20));
+        p->drawText(QRect(tx, ty, textWidth, 21), Qt::AlignLeft|Qt::AlignVCenter,
+                    p->fontMetrics().elidedText(name, Qt::ElideMiddle, textWidth));
 
         // ── Resolution | FPS | Duration ──────────────────────────────────
         QFont metaFont("Segoe UI", 8);
         p->setFont(metaFont);
         p->setPen(secondaryText);
-        double fps = idx.data(Qt::UserRole+10).toDouble(); // we'll stash FPS here
-        if (fps <= 0) fps = 24.0;
+        const double fps = idx.data(PlaylistModel::FpsRole).toDouble();
         int frames = idx.data(PlaylistModel::FrameCountRole).toInt();
         if (frames <= 0) frames = 1;
-        QRect metaRect(tx, r.y()+29, r.right()-tx-8, 16);
+        QRect metaRect(tx, ty+21, textWidth, 16);
         const int mediaW = idx.data(PlaylistModel::WidthRole).toInt();
         const int mediaH = idx.data(PlaylistModel::HeightRole).toInt();
         const QString resText = (mediaW > 0 && mediaH > 0)
             ? QString("%1x%2").arg(mediaW).arg(mediaH)
             : QStringLiteral("--");
-        const int seconds = fps > 0.0 ? static_cast<int>(std::round(frames / fps)) : 0;
+        const bool splitMetadata = opt.rect.height() >= splitMetadataHeight;
+        const auto metrics = p->fontMetrics();
+        const auto withDetail = [&](const QString& label, const QString& detail) {
+            const auto full = label + QStringLiteral(" · ") + detail;
+            return metrics.horizontalAdvance(full) <= textWidth ? full : label;
+        };
+        QString metadata = resText;
+        if (fps > 0.) {
+            const auto rate = QString::number(std::round(fps * 1000.) / 1000., 'g', 8) + QStringLiteral(" FPS");
+            const auto length = QStringLiteral("%1f").arg(frames);
+            const auto duration = QStringLiteral("%1s").arg(qRound(frames / fps));
+            if (splitMetadata) {
+                p->drawText(metaRect, Qt::AlignLeft|Qt::AlignVCenter, withDetail(resText, length));
+                metaRect.translate(0, 16);
+                metadata = withDetail(rate, duration);
+            } else {
+                metadata = withDetail(resText + QStringLiteral(" · ") + rate,
+                                      length + QStringLiteral(" · ") + duration);
+            }
+        }
         p->drawText(metaRect, Qt::AlignLeft|Qt::AlignVCenter,
-                    QString("%4  ·  %1 FPS  ·  %2f  ·  %3s")
-                        .arg(fps, 0, 'f', 1)
-                        .arg(frames)
-                        .arg(seconds)
-                        .arg(resText));
+                    metrics.elidedText(metadata, Qt::ElideRight, textWidth));
 
         // ── Format badge + Status ────────────────────────────────────────
         QString format = idx.data(PlaylistModel::FormatRole).toString();
-        QRect badgeRect(tx, r.y()+49, 36, 15);
+        QRect badgeRect(tx, ty + (splitMetadata ? 57 : 41), 36, 16);
         QColor badgeBg = (format=="EXR") ? QColor(0x5A,0x82,0x32) :
                          (format=="DPX") ? QColor(0x82,0x5A,0x32) : QColor(0x32,0x5A,0x82);
         p->setPen(Qt::NoPen);
@@ -214,14 +238,14 @@ public:
         else if (sc == kWIP) statusText = "WIP";
 
         if (!statusText.isEmpty()) {
-            QRect statusRect(tx+42, r.y()+49, 82, 15);
+            QRect statusRect(tx+52, badgeRect.y(), std::max(0, textWidth-52), badgeRect.height());
             p->setPen(sc);
             p->setFont(badgeFont);
             p->drawText(statusRect, Qt::AlignLeft|Qt::AlignVCenter, statusText);
             // Status dot
             p->setPen(Qt::NoPen);
             p->setBrush(sc);
-            p->drawEllipse(QPointF(tx+37, r.y()+56), 3.5, 3.5);
+            p->drawEllipse(QPointF(tx+44, badgeRect.center().y()), 3., 3.);
         }
 
         // ── Bottom border ────────────────────────────────────────────────
@@ -232,7 +256,58 @@ public:
     }
 
     QSize sizeHint(const QStyleOptionViewItem&, const QModelIndex&) const override {
-        return QSize(300, 82);
+        // QListView stretches list rows to its viewport. A fixed width
+        // would push the text and actions off screen in the docked panel.
+        const auto* list = qobject_cast<const QListView*>(parent());
+        const int width = list ? list->viewport()->width() : 300;
+        return QSize(1, width < 190 ? splitMetadataHeight : width < 296 ? stackedHeight : normalHeight);
+    }
+};
+
+class PlaylistListView final : public QListView
+{
+public:
+    using QListView::QListView;
+
+protected:
+    void keyPressEvent(QKeyEvent* event) override
+    {
+        QListView::keyPressEvent(event);
+        // QListView emits activated on Return but may still propagate the
+        // key to the panel, whose own keyboard navigation would open it again.
+        if (event->key() == Qt::Key_Return || event->key() == Qt::Key_Enter)
+            event->accept();
+    }
+};
+
+class PlaylistHeader final : public QWidget
+{
+public:
+    explicit PlaylistHeader(QWidget* parent) : QWidget(parent)
+    {
+        setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+    }
+
+    QBoxLayout* titleRow = new QHBoxLayout;
+    QHBoxLayout* actions = new QHBoxLayout;
+    QBoxLayout* filters = new QHBoxLayout;
+
+protected:
+    void resizeEvent(QResizeEvent* event) override
+    {
+        QWidget::resizeEvent(event);
+        const int w = event->size().width();
+        const bool narrow = w < 268;
+        const int margin = narrow ? 8 : 12;
+        layout()->setContentsMargins(margin, 10, margin, 10);
+        titleRow->setDirection(narrow ? QBoxLayout::TopToBottom : QBoxLayout::LeftToRight);
+        filters->setDirection(w < 218 ? QBoxLayout::TopToBottom : QBoxLayout::LeftToRight);
+        actions->setSpacing(narrow ? 2 : 6);
+        const int n = actions->count();
+        if (n == 0) return;
+        const int buttonWidth = std::clamp((w - 2 * margin - (n - 1) * actions->spacing()) / n, 16, 26);
+        for (int i = 0; i < n; ++i)
+            actions->itemAt(i)->widget()->setFixedWidth(buttonWidth);
     }
 };
 
@@ -250,16 +325,10 @@ public:
 protected:
     bool filterAcceptsRow(int sourceRow, const QModelIndex& sourceParent) const override
     {
-        const QModelIndex idx = sourceModel()->index(sourceRow, 0, sourceParent);
-        if (!idx.isValid()) return false;
-
-        const QString text = filterRegularExpression().pattern();
-        if (!text.isEmpty() &&
-            !idx.data(PlaylistModel::NameRole).toString().contains(text, Qt::CaseInsensitive)) {
-            return false;
-        }
-
+        // setFilterFixedString already escaped the user's literal text.
+        if (!QSortFilterProxyModel::filterAcceptsRow(sourceRow, sourceParent)) return false;
         if (_statusColor.isValid()) {
+            const QModelIndex idx = sourceModel()->index(sourceRow, 0, sourceParent);
             return idx.data(PlaylistModel::StatusColorRole).value<QColor>() == _statusColor;
         }
         return true;
@@ -296,19 +365,18 @@ PlaylistPanel::PlaylistPanel(std::shared_ptr<IPlaybackService> playback, QWidget
     vlay->setSpacing(0);
 
     // ── Header ─────────────────────────────────────────────────────────────
-    auto* header = new QWidget(this);
+    auto* header = new PlaylistHeader(this);
     header->setStyleSheet("background: transparent;");
     auto* hl = new QVBoxLayout(header);
     hl->setContentsMargins(12, 10, 12, 8);
     hl->setSpacing(8);
 
     // Title row
-    auto* titleRow = new QHBoxLayout();
+    auto* titleRow = header->titleRow;
     auto* titleLbl = new QLabel(QString::fromUtf8("播放列表"), this);
     titleLbl->setObjectName(QStringLiteral("PlaylistTitle"));
     titleLbl->setStyleSheet(QStringLiteral("font-size:12px;font-weight:750;background:transparent;"));
-    titleRow->addWidget(titleLbl);
-    titleRow->addStretch();
+    titleRow->addWidget(titleLbl, 1);
 
     auto addBtn = [&](const QString& txt, const QString& tip, const QString& extra={}) -> QToolButton* {
         auto* b = new QToolButton(this);
@@ -319,16 +387,17 @@ PlaylistPanel::PlaylistPanel(std::shared_ptr<IPlaybackService> playback, QWidget
     };
     auto* btnAdd = addBtn("+", QString::fromUtf8("添加文件"));
     auto* btnDel = addBtn(QString::fromUtf8("−"), QString::fromUtf8("移除"));
-    auto* btnClr = addBtn(QString::fromUtf8("✕"), QString::fromUtf8("清空"));
+    auto* btnClr = addBtn(QString::fromUtf8("×"), QString::fromUtf8("清空"));
     auto* btnA   = addBtn("A", QString::fromUtf8("设为对比 A"), "QToolButton{color:#2ECC71;font-weight:700;}");
     auto* btnB   = addBtn("B", QString::fromUtf8("设为对比 B"), "QToolButton{color:#E74C3C;font-weight:700;}");
     auto* btnSt  = addBtn(QString::fromUtf8("●"), QString::fromUtf8("切换状态"));
-    titleRow->addWidget(btnAdd); titleRow->addWidget(btnDel); titleRow->addWidget(btnClr);
-    titleRow->addWidget(btnA); titleRow->addWidget(btnB); titleRow->addWidget(btnSt);
+    for (auto* button : {btnAdd, btnDel, btnClr, btnA, btnB, btnSt})
+        header->actions->addWidget(button);
+    titleRow->addLayout(header->actions);
     hl->addLayout(titleRow);
 
     // ── Search + Filter ────────────────────────────────────────────────────
-    auto* sfRow = new QHBoxLayout();
+    auto* sfRow = header->filters;
     sfRow->setSpacing(8);
     _p->searchEdit = new QLineEdit(this);
     _p->searchEdit->setPlaceholderText(QString::fromUtf8("搜索片段..."));
@@ -341,6 +410,7 @@ PlaylistPanel::PlaylistPanel(std::shared_ptr<IPlaybackService> playback, QWidget
     _p->filterCombo = new QComboBox(this);
     _p->filterCombo->addItems({QString::fromUtf8("全部状态"), QString::fromUtf8("已通过"), QString::fromUtf8("审阅中"), QString::fromUtf8("需修改"), "WIP"});
     _p->filterCombo->setFixedHeight(32);
+    _p->filterCombo->setMinimumWidth(88);
     _p->filterCombo->setObjectName(QStringLiteral("PlaylistFilter"));
     _p->filterCombo->setStyleSheet(QStringLiteral("QComboBox{border-radius:7px;padding:4px 8px;font-size:11px;}"));
     sfRow->addWidget(_p->filterCombo);
@@ -351,11 +421,14 @@ PlaylistPanel::PlaylistPanel(std::shared_ptr<IPlaybackService> playback, QWidget
     _p->model = new PlaylistModel(this);
     _p->proxyModel = new PlaylistFilterProxyModel(this);
     _p->proxyModel->setSourceModel(_p->model);
+    _p->proxyModel->setFilterRole(PlaylistModel::NameRole);
     _p->proxyModel->setFilterCaseSensitivity(Qt::CaseInsensitive);
 
-    _p->listView = new QListView(this);
+    _p->listView = new PlaylistListView(this);
     _p->listView->setModel(_p->proxyModel);
     _p->listView->setItemDelegate(new ShotCardDelegate(_p->listView));
+    _p->listView->setUniformItemSizes(true);
+    _p->listView->setResizeMode(QListView::Adjust);
     _p->listView->setDragDropMode(QAbstractItemView::DragDrop);
     _p->listView->setDefaultDropAction(Qt::CopyAction);
     _p->listView->setSelectionMode(QAbstractItemView::ExtendedSelection);
@@ -382,7 +455,6 @@ PlaylistPanel::PlaylistPanel(std::shared_ptr<IPlaybackService> playback, QWidget
         _p->proxyModel->setStatusFilter(color);
     });
     connect(_p->listView, &QListView::activated, this, &PlaylistPanel::_onItemActivated);
-    connect(_p->listView, &QListView::doubleClicked, this, &PlaylistPanel::_onItemActivated);
     connect(_p->listView, &QListView::customContextMenuRequested, this, [this](const QPoint& pos){
         QMenu m(this);
         m.setObjectName(QStringLiteral("PlaylistContextMenu"));
@@ -446,23 +518,36 @@ void PlaylistPanel::paintEvent(QPaintEvent* event)
 
 int PlaylistPanel::currentShotIndex() const
 {
-    auto sel = _p->listView->selectionModel()->selectedIndexes();
+    auto* selection = _p->listView->selectionModel();
+    const auto current = selection->currentIndex();
+    if (current.isValid() && selection->isSelected(current))
+        return _p->proxyModel->mapToSource(current).row();
+    const auto sel = selection->selectedIndexes();
     if (sel.isEmpty()) return -1;
     return _p->proxyModel->mapToSource(sel.first()).row();
 }
 
-void PlaylistPanel::_onAddFiles()
+static void importPlaylistPaths(PlaylistPanel& panel, const QStringList& paths)
 {
-    QStringList paths = QFileDialog::getOpenFileNames(this, QString::fromUtf8("添加文件"), {},
-        MediaProbe::mediaFileDialogFilter());
-    for (auto& p : paths) {
+    QStringList clips;
+    for (const auto& p : paths) {
         const QString suffix = QFileInfo(p).suffix().toLower();
-        if (ReviewExport::isStillImage(p) && (suffix == "exr" || suffix == "dpx")) {
-            Q_EMIT sequenceImportRequested(p);
+        if ((suffix == "exr" || suffix == "dpx") && ReviewExport::isStillImage(p)) {
+            // Keep the order seen by synchronous sequence import handlers.
+            panel.model()->addPaths(clips);
+            clips.clear();
+            Q_EMIT panel.sequenceImportRequested(p);
         } else {
-            _p->model->addPath(p);
+            clips.append(p);
         }
     }
+    panel.model()->addPaths(clips);
+}
+
+void PlaylistPanel::_onAddFiles()
+{
+    importPlaylistPaths(*this, QFileDialog::getOpenFileNames(this, QString::fromUtf8("添加文件"), {},
+        MediaProbe::mediaFileDialogFilter()));
 }
 void PlaylistPanel::_onRemove()
 {
@@ -470,21 +555,16 @@ void PlaylistPanel::_onRemove()
     if (sel.isEmpty()) {
         return;
     }
-    std::vector<int> rows;
+    QList<int> rows;
     QStringList removedPaths;
     for (auto& i : sel) {
         const int row = _p->proxyModel->mapToSource(i).row();
-        if (row >= 0 && std::find(rows.begin(), rows.end(), row) == rows.end()) {
+        if (row >= 0 && row < _p->model->shotCount()) {
             rows.push_back(row);
-            if (row < _p->model->shotCount()) {
-                removedPaths << _p->model->shotAt(row).path;
-            }
+            removedPaths << _p->model->shotAt(row).path;
         }
     }
-    std::sort(rows.rbegin(), rows.rend());
-    for (int r : rows) {
-        _p->model->removeShotAt(r);
-    }
+    _p->model->removeShots(std::move(rows));
     if (!removedPaths.isEmpty()) {
         Q_EMIT shotsRemoved(removedPaths);
     }
@@ -506,9 +586,12 @@ void PlaylistPanel::_onItemActivated(const QModelIndex& i)
 {
     QModelIndex src = _p->proxyModel->mapToSource(i);
     if (!src.isValid()) return;
-    const auto& s = _p->model->shotAt(src.row());
-    _p->model->setCurrentIndex(src.row());
-    Q_EMIT shotActivated(s.path);
+    auto* selection = _p->listView->selectionModel();
+    selection->setCurrentIndex(i, selection->isSelected(i)
+        ? QItemSelectionModel::NoUpdate : QItemSelectionModel::ClearAndSelect);
+    // The active playback row changes only after the open succeeds.
+    const QString path = _p->model->shotAt(src.row()).path;
+    Q_EMIT shotActivated(path);
 }
 void PlaylistPanel::_onSetShotA() { int i=currentShotIndex(); if(i>=0){_p->shotA=i; const auto& s=_p->model->shotAt(i); Q_EMIT shotASelected(s.path);} }
 void PlaylistPanel::_onSetShotB() { int i=currentShotIndex(); if(i>=0){_p->shotB=i; const auto& s=_p->model->shotAt(i); Q_EMIT shotBSelected(s.path);} }
@@ -517,8 +600,14 @@ void PlaylistPanel::_onCycleStatus()
     auto sel = _p->listView->selectionModel()->selectedIndexes();
     if (sel.isEmpty()) return;
     static const QColor colors[] = {kSec, kApproved, kReview, kNeedsFix, kWIP};
-    for (auto& i : sel) {
-        int r = _p->proxyModel->mapToSource(i).row();
+    // Changing a status can immediately remove that row from the filter.
+    // Resolve the entire selection while all proxy indexes are still valid.
+    QList<int> rows;
+    for (const auto& i : std::as_const(sel)) {
+        const auto source = _p->proxyModel->mapToSource(i);
+        if (source.isValid()) rows.append(source.row());
+    }
+    for (const int r : std::as_const(rows)) {
         QColor cur = _p->model->statusColorAt(r);
         int ci=0; for (int j=1;j<5;j++) if(cur==colors[j]){ci=j;break;}
         QColor next = colors[(ci+1)%5];
@@ -555,20 +644,19 @@ void PlaylistPanel::keyPressEvent(QKeyEvent* e)
     QWidget::keyPressEvent(e);
 }
 
-void PlaylistPanel::dragEnterEvent(QDragEnterEvent* e) { if(e->mimeData()->hasUrls()) e->acceptProposedAction(); }
-void PlaylistPanel::dropEvent(QDropEvent* e) {
-    for (auto& u : e->mimeData()->urls()) {
-        if (!u.isLocalFile()) {
-            continue;
-        }
-        const QString path = u.toLocalFile();
-        const QString suffix = QFileInfo(path).suffix().toLower();
-        if (ReviewExport::isStillImage(path) && (suffix == "exr" || suffix == "dpx")) {
-            Q_EMIT sequenceImportRequested(path);
-        } else {
-            _p->model->addPath(path);
-        }
+void PlaylistPanel::dragEnterEvent(QDragEnterEvent* e) {
+    for (const auto& url : e->mimeData()->urls()) {
+        if (url.isLocalFile()) { e->acceptProposedAction(); return; }
     }
+}
+void PlaylistPanel::dropEvent(QDropEvent* e) {
+    if (e->dropAction() == Qt::IgnoreAction) return;
+    QStringList paths;
+    for (const auto& u : e->mimeData()->urls()) {
+        if (u.isLocalFile() && !u.toLocalFile().isEmpty()) paths.append(u.toLocalFile());
+    }
+    if (paths.isEmpty()) return;
+    importPlaylistPaths(*this, paths);
     e->acceptProposedAction();
 }
 

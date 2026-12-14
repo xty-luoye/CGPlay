@@ -93,6 +93,27 @@ static bool removedAndSorted() {
     CHECK(waitUntil([&]{return model.findChildren<JobHandle*>().isEmpty();}));CHECK(model.shotCount()==2);
     return true;
 }
+static bool bulkRows() {
+    PlaylistModel model;
+    model.addPaths({path(0),QString(),path(1),path(2),path(1),path(3),path(2)});
+    CHECK(model.shotCount()==6);
+    model.setCurrentIndex(3);
+    QPersistentModelIndex survivor(model.index(3));
+    CHECK(waitUntil([]{return probeCount()==1;},1500));
+    model.removeShots({2,4,5,1,2,90,-1});
+    CHECK(model.shotCount()==2 && model.currentIndex()==1 && survivor.row()==1);
+    CHECK(model.shotAt(1).path==path(1));
+    model.addPath(path(2));
+    model.addPath(path(1),25);
+    CHECK(waitUntil([&]{return ready(model);},9000));
+    CHECK(model.shotAt(1).fps==30 && model.shotAt(2).width==96 && model.shotAt(3).fps==25);
+    CHECK(probeCount()==3);
+    model.removeShots({0,1,3});
+    CHECK(!survivor.isValid() && model.currentIndex()==-1 && model.shotCount()==1);
+    auto saved=model.toJson();saved["current_index"]=17;model.fromJson(saved);
+    CHECK(model.currentIndex()==-1);
+    return true;
+}
 static bool clearReadd() {
     PlaylistModel model;model.addPath(path(0));CHECK(waitUntil([]{return probeCount()>0;},1000));
     model.clear();model.addPath(path(0));model.setStatusColor(0,Qt::green);
@@ -163,11 +184,20 @@ int main(int argc,char**argv){
     QApplication app(argc,argv);app.setProperty("cgplay.automationBackground",true);QThreadPool::globalInstance()->setMaxThreadCount(4);
     const int fontId=QFontDatabase::addApplicationFont("C:/Windows/Fonts/msyh.ttc");
     const auto families=QFontDatabase::applicationFontFamilies(fontId);if(!families.isEmpty())app.setFont(QFont(families.first(),10));
-    for(int i=0;i<12;++i){QFile f(path(i));f.open(QIODevice::WriteOnly);f.write("fixture");}QFile::remove("probe_calls.txt");
+    bool fixturesReady=true;
+    for(int i=0;i<12;++i){
+        QFile f(path(i));
+        if(!f.open(QIODevice::WriteOnly)||f.write("fixture")!=7||!f.flush()){
+            report["fixtureError"]=f.fileName()+": "+f.errorString();
+            fixturesReady=false;
+            break;
+        }
+    }
+    QFile::remove("probe_calls.txt");
     const QString scenario=argc>1?QString::fromLocal8Bit(argv[1]):QString();
-    const bool ok=scenario=="drop"?drop():scenario=="remove-sort"?removedAndSorted():scenario=="clear-readd"?clearReadd():scenario=="restore"?restore():scenario=="queue"?queue():scenario=="queued-completion"?queuedCompletion():scenario=="destroy"?destroyed():scenario=="pending-persistence"?pendingPersistence():scenario=="confirmed-metadata"?confirmedMetadataWins():scenario=="export-guard"&&exportGuard();
+    const bool ok=scenario=="bulk-rows"?bulkRows():scenario=="drop"?drop():scenario=="remove-sort"?removedAndSorted():scenario=="clear-readd"?clearReadd():scenario=="restore"?restore():scenario=="queue"?queue():scenario=="queued-completion"?queuedCompletion():scenario=="destroy"?destroyed():scenario=="pending-persistence"?pendingPersistence():scenario=="confirmed-metadata"?confirmedMetadataWins():scenario=="export-guard"&&exportGuard();
     QThreadPool::globalInstance()->waitForDone();int visible=0;EnumWindows([](HWND h,LPARAM p)->BOOL{DWORD pid=0;GetWindowThreadProcessId(h,&pid);if(pid==GetCurrentProcessId()&&IsWindowVisible(h))++*reinterpret_cast<int*>(p);return TRUE;},reinterpret_cast<LPARAM>(&visible));
-    report["scenario"]=scenario;report["passed"]=ok&&visible==0&&uiImages==0;report["background"]=qEnvironmentVariable("QT_QPA_PLATFORM")=="offscreen";report["visiblePlatformWindows"]=visible;report["thumbnailPeak"]=peak.load();report["thumbnailCanceled"]=canceled.load();report["uiImages"]=uiImages.load();
+    report["scenario"]=scenario;report["passed"]=fixturesReady&&ok&&visible==0&&uiImages==0;report["background"]=qEnvironmentVariable("QT_QPA_PLATFORM")=="offscreen";report["visiblePlatformWindows"]=visible;report["thumbnailPeak"]=peak.load();report["thumbnailCanceled"]=canceled.load();report["uiImages"]=uiImages.load();
     std::puts(QJsonDocument(report).toJson(QJsonDocument::Compact).constData());return report["passed"].toBool()?0:1;
 }
 '''
@@ -243,6 +273,7 @@ class PlaylistAsyncContract(unittest.TestCase):
         self.assertLessEqual(data["thumbnailPeak"], 2, data)
 
     def test_slow_drop_remains_responsive_and_deduplicates_probe(self): self.scenario("drop")
+    def test_batch_removal_preserves_shared_requests_and_readd(self): self.scenario("bulk-rows")
     def test_remove_current_and_sort_never_resurrect_or_misapply_rows(self): self.scenario("remove-sort")
     def test_clear_and_readd_same_path_discards_canceled_metadata(self): self.scenario("clear-readd")
     def test_restore_returns_saved_rows_then_refreshes_metadata(self): self.scenario("restore")

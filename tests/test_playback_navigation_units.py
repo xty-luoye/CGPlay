@@ -1,12 +1,14 @@
 """Hidden native Qt regressions for navigation units and unclipped progress labels."""
 import re
+import os
+from pathlib import Path
 import unittest
 
 from tests.native_review_probe import build_and_run
 from tests.test_review_metadata_repairs import ROOT, TL
 
 
-OUT = ROOT / "tests/artifacts/2026-11-11-playback-interaction/timeline_units"
+OUT = Path(os.environ.get("CGPLAY_TIMELINE_TEST_ARTIFACT", ROOT / "tests/artifacts/timeline_units"))
 
 HEADERS = r'''
 #include <QApplication>
@@ -14,13 +16,21 @@ HEADERS = r'''
 #include <QFontDatabase>
 #include <QMenu>
 #include <QToolButton>
+#include <atomic>
 #include <limits>
 #include "ui/app/PlaybackBar.h"
+#include "media/MediaProbe.h"
 #include "features/timeline/TimelineWidget.cpp"
 using namespace cgplay;
 namespace cgplay {
+static std::atomic<int> builds{0}, obsoleteBuilds{0};
 QVector<ThumbnailFrame> ThumbnailService::buildTimelineThumbnails(
- const QString&, int, double, int, const OcioManager::PreviewTransformSettings&, JobContext*) { return {}; }
+ const QString& path, int total, double, int, const OcioManager::PreviewTransformSettings&, JobContext*) {
+    if (path != "latest.exr" || total != 2460 || QThread::currentThread() == qApp->thread())
+        ++obsoleteBuilds;
+    ++builds;
+    return {};
+ }
 bool MediaProbe::isStillImagePath(const QString&) { return false; }
 QVector<SequenceFrame> MediaProbe::collectSequenceFiles(const QString&) { return {}; }
 bool ReviewExport::isStillImage(const QString&) { return false; }
@@ -113,6 +123,24 @@ int main(int argc, char** argv) {
  report["hiddenTimelineScreenshot"] = timeline.grab().save(QDir(QString::fromUtf8(argv[1])).filePath("timeline_seconds.png"));
  timeline.setMediaPath(QString());
  report["closedMediaClearsProgress"] = progress->text() == "0 / 0";
+ timeline.setMediaPath("discarded.exr");
+ timeline.setMediaPath("latest.exr");
+ QTimer frames;
+ int counter = 0;
+ QObject::connect(&frames, &QTimer::timeout, [&] {
+     playback->proxy.currentFrameChanged(++counter, playback->length);
+ });
+ frames.start(12);
+ QEventLoop loop;
+ QTimer::singleShot(1150, &loop, &QEventLoop::quit);
+ loop.exec();
+ frames.stop();
+ report["oneBackgroundBuildDuringPlayback"]=builds==1 && obsoleteBuilds==0 && counter>10;
+ timeline.setMediaPath("closed.exr");
+ timeline.setMediaPath(QString());
+ QTimer::singleShot(750, &loop, &QEventLoop::quit);
+ loop.exec();
+ report["closeCancelsPendingBuild"]=builds==1 && obsoleteBuilds==0;
  return finish(report);
 }
 '''

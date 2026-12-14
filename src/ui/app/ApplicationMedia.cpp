@@ -2,16 +2,121 @@
 
 #include "common/jobs/JobSystem.h"
 
+#if CGPLAY_HAS_TLRENDER
+#include <tlRender/Timeline/Player.h>
+#include <ftk/Core/Observable.h>
+#endif
+
 #include <numeric>
 
 
 namespace cgplay {
 
+#if CGPLAY_HAS_TLRENDER
+namespace {
+
+// Paused seeks can enqueue a missing block *behind* the target after the
+// forward block. On long-GOP HEVC this seeks the reader back to a keyframe
+// and can leave the clock running for seconds without an updated image.
+class PausedHevcSeekCache final : public QObject
+{
+public:
+    explicit PausedHevcSeekCache(const std::shared_ptr<tl::Player>& player)
+        : _player(player)
+    {
+        _seek = ftk::Observer<OTIO_NS::RationalTime>::create(player->observeSeek(),
+            [this](const OTIO_NS::RationalTime& target) {
+                const auto player = _player.lock();
+                if (!player || player->getPlayback() != tl::Playback::Stop ||
+                    !player->getCompare().empty()) return;
+                const auto& options = player->getCacheOptions();
+                if (options.readBehind <= 0.F || options.videoGB <= 0.F) return;
+                const auto& frames = player->getCurrentVideo();
+                if (!frames.empty() && std::abs((target - frames.front().time)
+                    .value_rescaled_to(target.rate())) <= 1.) return;
+                for (const auto& range : player->observeCacheInfo()->get().video)
+                    if (range.contains(target)) return;
+
+                _saved = options;
+                _forward = options;
+                // tlRender reserves at most one quarter of the cache for
+                // earlier frames. Keep that space free while stopped so
+                // restoring the original window cannot evict its leading edge.
+                _forward.videoGB *= .75F;
+                _forward.readBehind = 0.F;
+                _pending = true;
+                player->setCacheOptions(_forward);
+            }, ftk::ObserverAction::Suppress);
+        _playback = ftk::Observer<tl::Playback>::create(player->observePlayback(),
+            [this](tl::Playback mode) {
+                if (!_pending || mode == tl::Playback::Stop) return;
+                // The notification precedes the native playback state commit.
+                QTimer::singleShot(0, this, [this] {
+                    const auto player = _player.lock();
+                    if (player && player->getPlayback() != tl::Playback::Stop) restore();
+                });
+            }, ftk::ObserverAction::Suppress);
+    }
+
+    ~PausedHevcSeekCache() override { restore(); }
+
+private:
+    void restore()
+    {
+        if (!_pending) return;
+        _pending = false;
+        // An explicit cache change made while paused takes precedence.
+        if (const auto player = _player.lock(); player && player->getCacheOptions() == _forward)
+            player->setCacheOptions(_saved);
+    }
+
+    std::weak_ptr<tl::Player> _player;
+    std::shared_ptr<ftk::Observer<OTIO_NS::RationalTime>> _seek;
+    std::shared_ptr<ftk::Observer<tl::Playback>> _playback;
+    tl::PlayerCacheOptions _saved, _forward;
+    bool _pending = false;
+};
+
+} // namespace
+#endif
 
 
 void MainWindow::openFile(const QString& path)
 {
+    _openFile(path, nullptr);
+}
+
+void MainWindow::_openPlaylistItem(const QString& path)
+{
+    auto* model = _p->playlist->model();
+    const int row = _p->playlist->currentShotIndex();
+    // The selection may change while the probe is running. Keep the source
+    // row, not a filtered position or the first file with a matching path.
+    if (row >= 0 && model->shotAt(row).path == path)
+        _openFile(path, nullptr, model->index(row));
+    else
+        openFile(path);
+}
+
+MainWindow::MediaOpenProbe MainWindow::_startMediaProbe(QObject* owner, const QString& path, double sequenceFpsOverride)
+{
+    const auto mediaInfo = std::make_shared<MediaInfo>();
+    auto* job = JobRunner::start(
+        QStringLiteral("media.probe"),
+        owner,
+        8000,
+        [path, sequenceFpsOverride, mediaInfo](JobContext& context) {
+            *mediaInfo = MediaProbe::probe(path, sequenceFpsOverride, &context);
+            return JobOutcome::success();
+        });
+    return {job, mediaInfo};
+}
+
+void MainWindow::_openFile(const QString& path, const MediaOpenProbe* prepared,
+                           const QPersistentModelIndex& playlistItem)
+{
     if (path.isEmpty()) return;
+    const bool fromPlaylist = playlistItem.isValid();
 
     _p->pendingComparePath.clear();
     disconnect(_p->playlistOpenConnection);
@@ -26,7 +131,8 @@ void MainWindow::openFile(const QString& path)
     double sequenceFpsOverride = 0.0;
     if (isSequenceLikeStill && _p->playlist && _p->playlist->model()) {
         auto* playlistModel = _p->playlist->model();
-        for (int i = 0; i < playlistModel->shotCount(); ++i) {
+        if (fromPlaylist) sequenceFpsOverride = playlistModel->shotAt(playlistItem.row()).fps;
+        for (int i = 0; !fromPlaylist && i < playlistModel->shotCount(); ++i) {
             const auto& shot = playlistModel->shotAt(i);
             if (shot.path == path && shot.fps > 0.0) {
                 sequenceFpsOverride = shot.fps;
@@ -43,37 +149,46 @@ void MainWindow::openFile(const QString& path)
         _p->mediaProbeJob.clear();
     }
     const quint64 generation = ++_p->mediaProbeGeneration;
-    const auto mediaInfo = std::make_shared<MediaInfo>();
-    auto* job = JobRunner::start(
-        QStringLiteral("media.probe"),
-        this,
-        8000,
-        [path, sequenceFpsOverride, mediaInfo](JobContext& context) {
-            *mediaInfo = MediaProbe::probe(path, sequenceFpsOverride, &context);
-            return JobOutcome::success();
-        });
+    const auto probe = prepared ? *prepared : _startMediaProbe(this, path, sequenceFpsOverride);
+    auto* job = probe.job;
     _p->mediaProbeJob = job;
-    connect(job, &JobHandle::finished, this,
-        [this, job, path, sequenceFpsOverride, generation, mediaInfo](const JobOutcome& outcome) {
-            job->deleteLater();
-            if (_p->mediaProbeJob == job) {
-                _p->mediaProbeJob.clear();
-            }
-            if (generation != _p->mediaProbeGeneration) {
-                return;
-            }
-            if (mediaInfo->error == QStringLiteral("Media probe canceled")) {
-                _p->pendingComparePath.clear();
-                return;
-            }
-            if (!outcome.succeeded()) {
-                _p->pendingComparePath.clear();
-                Q_EMIT mediaOpenFailed(path, outcome.errorMessage.isEmpty()
-                    ? QStringLiteral("Media probing failed or was canceled.") : outcome.errorMessage);
-                return;
-            }
-            _openFileWithMediaInfo(path, sequenceFpsOverride, *mediaInfo);
-        });
+    const auto finish = [this, job, path, sequenceFpsOverride, generation, mediaInfo = probe.info,
+                         playlistItem, fromPlaylist](const JobOutcome& outcome) {
+        job->deleteLater();
+        if (_p->mediaProbeJob == job) {
+            _p->mediaProbeJob.clear();
+        }
+        if (generation != _p->mediaProbeGeneration) {
+            return;
+        }
+        if ((fromPlaylist && !playlistItem.isValid()) ||
+            mediaInfo->error == QStringLiteral("Media probe canceled")) {
+            _p->pendingComparePath.clear();
+            return;
+        }
+        if (!outcome.succeeded()) {
+            _p->pendingComparePath.clear();
+            Q_EMIT mediaOpenFailed(path, outcome.errorMessage.isEmpty()
+                ? QStringLiteral("Media probing failed or was canceled.") : outcome.errorMessage);
+            return;
+        }
+        // A missing file leaves the native player untouched. Do not clear
+        // the current annotations, timeline and recovery identity either.
+        if (!mediaInfo->exists) {
+            _p->pendingComparePath.clear();
+            Q_EMIT mediaOpenFailed(path, mediaInfo->error);
+            return;
+        }
+        _openFileWithMediaInfo(path, sequenceFpsOverride, *mediaInfo, playlistItem);
+    };
+    if (prepared) {
+        // Begin decoding immediately if the metadata arrived during window construction.
+        if (const auto result = job->readyOutcome()) {
+            finish(*result);
+            return;
+        }
+    }
+    connect(job, &JobHandle::finished, this, finish);
 }
 
 void MainWindow::_selectCompareB(const QString& path)
@@ -96,7 +211,8 @@ void MainWindow::_selectCompareB(const QString& path)
 void MainWindow::_openFileWithMediaInfo(
     const QString& path,
     double sequenceFpsOverride,
-    const MediaInfo& mediaInfo)
+    const MediaInfo& mediaInfo,
+    const QPersistentModelIndex& playlistItem)
 {
     const QFileInfo incomingInfo(path);
     const QString incomingSuffix = incomingInfo.suffix().toLower();
@@ -109,12 +225,21 @@ void MainWindow::_openFileWithMediaInfo(
     }
     if (auto* events = _p->playbackCtrl->signalProxy()) {
         _p->playlistOpenConnection = connect(events, &PlaybackServiceSignals::fileOpened, this,
-            [this, path, mediaInfo, sequenceFpsOverride](const QString& openedPath) {
+            [this, path, mediaInfo, sequenceFpsOverride, playlistItem,
+             fromPlaylist = playlistItem.isValid()](const QString& openedPath) {
                 if (openedPath != path) return;
+                if (fromPlaylist && !playlistItem.isValid()) return;
+#if CGPLAY_HAS_TLRENDER
+                if (std::max(mediaInfo.width, mediaInfo.height) > 4096 &&
+                    mediaInfo.codecName.compare(QStringLiteral("hevc"), Qt::CaseInsensitive) == 0) {
+                    if (auto player = _p->playbackCtrl->player())
+                        _pausedSeekCache = std::make_unique<PausedHevcSeekCache>(player);
+                }
+#endif
                 if (_p->playlist && _p->playlist->model()) {
                     auto* playlistModel = _p->playlist->model();
-                    int existingIndex = -1;
-                    for (int i = 0; i < playlistModel->shotCount(); ++i) {
+                    int existingIndex = playlistItem.row();
+                    for (int i = 0; existingIndex < 0 && i < playlistModel->shotCount(); ++i) {
                         if (playlistModel->shotAt(i).path == path) {
                             existingIndex = i;
                             break;
@@ -139,7 +264,11 @@ void MainWindow::_openFileWithMediaInfo(
     _p->autoPlayPending = mediaInfo.isVideo;
     Q_EMIT mediaPlayerOpening(path);
     if (auto* playback = dynamic_cast<PlaybackController*>(_p->playbackCtrl.get())) {
-        playback->openFile(path, sequenceFpsOverride, mediaInfo.codecName);
+        auto* app = qobject_cast<Application*>(qApp);
+        const auto hw = app ? app->hwDecodeManager() : nullptr;
+        const bool tryHardware = hw && hw->shouldTryHardware(
+            mediaInfo.codecName, mediaInfo.pixelFormat, mediaInfo.width, mediaInfo.height);
+        playback->openFile(path, sequenceFpsOverride, mediaInfo.codecName, tryHardware);
     } else {
         _p->playbackCtrl->openFile(path, sequenceFpsOverride);
     }
@@ -187,6 +316,7 @@ void MainWindow::_openFileWithMediaInfo(
 
 void MainWindow::_resetMediaSession(const QString& path, const QString& fingerprint)
 {
+    _pausedSeekCache.reset();
     // Commit a new media identity before touching callbacks or progress UI.
     ++_p->mediaGenerationId;
     _p->currentPath = path;

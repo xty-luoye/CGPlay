@@ -1,4 +1,5 @@
 #include "ApplicationInternal.h"
+#include <QActionGroup>
 #include <QPair>
 #include "annotation/VideoExportTask.h"
 #include "common/jobs/JobSystem.h"
@@ -513,12 +514,6 @@ void MainWindow::_setupUI()
     connect(_p->playbackBar, &PlaybackBar::translationModeChanged, this, [this](const QString& modeId) {
         _setTranslationPlaybackMode(modeId);
     });
-    connect(_p->playbackBar, &PlaybackBar::translationVisibilityToggled, this, [this](bool visible) {
-        _onPlaybackTranslationToggled(visible);
-        if (_p->windowSettings) {
-            _p->windowSettings->setValue(QStringLiteral("ai/subtitles/translationVisible"), visible);
-        }
-    });
     centerSplitter->setStretchFactor(0, 1);
     centerSplitter->setStretchFactor(1, 0);
     centerSplitter->setStretchFactor(2, 0);
@@ -668,14 +663,12 @@ void MainWindow::_setupAIAgentWorkspace()
         appColorProperty("cgplay.toolbarColor"), dockSurface.darker(110));
     const QColor dockText = compositeOpaque(
         appColorProperty("cgplay.textColor"), qApp ? qApp->palette().color(QPalette::Text) : QColor("#D8DEE7"));
-    const QColor dockBorder = compositeOpaque(
-        appColorProperty("cgplay.borderColor"), dockText.darker(180));
     _p->aiDock->setStyleSheet(QStringLiteral(
         "QDockWidget{background:%1;color:%2;border:0;}"
-        "QDockWidget::title{background:%4;padding:10px 12px;color:%2;font-weight:600;"
+        "QDockWidget::title{background:%3;padding:10px 12px;color:%2;font-weight:600;"
              "border:0;}" )
         .arg(dockSurface.name(QColor::HexArgb), dockText.name(QColor::HexArgb),
-             dockBorder.name(QColor::HexArgb), dockTitle.name(QColor::HexArgb)));
+             dockTitle.name(QColor::HexArgb)));
 
     const auto ensureWorkspace = [this, providerManager, workflowService, eventBus] {
         if (_p->aiWorkspace) return;
@@ -1222,21 +1215,27 @@ void MainWindow::_setupMenuBar()
         aiWorkspaceAction->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_A));
         viewMenu->addAction(aiWorkspaceAction);
     }
-    if (auto* codexDock = findChild<QDockWidget*>(QStringLiteral("CodexAgentWorkspaceDock"))) {
-        QAction* codexWorkspaceAction = codexDock->toggleViewAction();
-        codexWorkspaceAction->setText(QStringLiteral("Codex 工作台"));
-        viewMenu->addAction(codexWorkspaceAction);
-    }
     _p->translationToggleAction = viewMenu->addAction(QStringLiteral("字幕翻译"));
     tagCommandAction(_p->translationToggleAction, QStringLiteral("translation.toggle"));
     _p->translationToggleAction->setCheckable(true);
     _p->translationToggleAction->setChecked(_p->playbackBar && _p->playbackBar->translationVisible());
     _p->translationToggleAction->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_T));
-    connect(_p->translationToggleAction, &QAction::toggled, this, [this](bool visible) {
+    // Hiding the legacy strip also unchecks its action. The subtitle overlay
+    // can remain enabled, so reflect the final state of the playback control.
+    const auto applyTranslationVisibility = [this](bool visible) {
         _onPlaybackTranslationToggled(visible);
+        const bool active = _p->playbackBar && _p->playbackBar->translationVisible();
+        const QSignalBlocker blocker(_p->translationToggleAction);
+        _p->translationToggleAction->setChecked(active);
         if (_p->windowSettings) {
-            _p->windowSettings->setValue(QStringLiteral("ai/subtitles/translationVisible"), visible);
+            _p->windowSettings->setValue(QStringLiteral("ai/subtitles/translationVisible"), active);
         }
+    };
+    connect(_p->translationToggleAction, &QAction::toggled, this, applyTranslationVisibility);
+    connect(_p->playbackBar, &PlaybackBar::translationVisibilityToggled, this, applyTranslationVisibility);
+    connect(viewMenu, &QMenu::aboutToShow, this, [this] {
+        const QSignalBlocker blocker(_p->translationToggleAction);
+        _p->translationToggleAction->setChecked(_p->playbackBar && _p->playbackBar->translationVisible());
     });
 
     auto* windowMenu = mb->addMenu(QStringLiteral("窗口"));
@@ -1338,28 +1337,25 @@ void MainWindow::_setupMenuBar()
     endAction->setShortcut(Qt::Key_End); tagCommandAction(endAction, QStringLiteral("playback.gotoEnd"));
 
     auto* hwMenu = pbMenu->addMenu(QStringLiteral("硬件解码"));
-    auto updateHw = [hwMenu] {
-        hwMenu->clear();
-        auto* app = qobject_cast<Application*>(qApp);
-        if (!app) {
-            return;
-        }
-        auto hw = app->hwDecodeManager();
-        if (!hw) {
-            return;
-        }
+    hwMenu->setObjectName(QStringLiteral("videoDecodeMenu"));
+    auto* decodeApp = qobject_cast<Application*>(qApp);
+    if (auto hw = decodeApp ? decodeApp->hwDecodeManager() : nullptr) {
+        auto* group = new QActionGroup(hwMenu);
         for (int i = 0; i <= static_cast<int>(HwAccelType::Auto); ++i) {
             const auto t = static_cast<HwAccelType>(i);
-            auto* action = hwMenu->addAction(hwAccelName(t), [hw, t] { hw->setHwAccelType(t); });
+            const auto label = t == HwAccelType::Auto ? QStringLiteral("自动（超高清 HEVC 10 位）") :
+                t == HwAccelType::None ? QStringLiteral("软件（CPU）") : hwAccelName(t);
+            auto* action = hwMenu->addAction(label, [hw, t] { hw->setHwAccelType(t); });
+            group->addAction(action);
+            action->setData(i);
+            action->setEnabled(HardwareDecodeManager::canRequest(t));
             action->setCheckable(true);
             action->setChecked(hw->hwAccelType() == t);
+            connect(hw.get(), &HardwareDecodeManager::hwAccelChanged, action,
+                    [action, t](HwAccelType choice) { action->setChecked(choice == t); });
         }
-    };
-    updateHw();
-    if (auto* playbackSignals = _p->playbackCtrl ? _p->playbackCtrl->signalProxy() : nullptr) {
-        connect(playbackSignals, &PlaybackServiceSignals::fileOpened, this, [updateHw](const QString&) {
-            updateHw();
-        });
+        hwMenu->addSeparator();
+        hwMenu->addAction(QStringLiteral("重新打开媒体后生效"))->setEnabled(false);
     }
 
     auto* helpMenu = mb->addMenu(QStringLiteral("帮助"));
@@ -1547,7 +1543,13 @@ void MainWindow::_loadHostExtensionContributions()
         return true;
     });
     addBuiltIn({QStringLiteral("translation.toggle"), QStringLiteral("字幕翻译"), {}, {}, {}, QStringLiteral("Ctrl+Shift+T")}, [this](bool) {
-        if (!_p->translationToggleAction) return false;
+        if (!_p->translationToggleAction || !_p->playbackBar) return false;
+        // An asynchronous subtitle load can change the playback button
+        // without emitting toggled(). Start from what the user currently sees.
+        {
+            const QSignalBlocker blocker(_p->translationToggleAction);
+            _p->translationToggleAction->setChecked(_p->playbackBar->translationVisible());
+        }
         _p->translationToggleAction->trigger();
         return true;
     });
@@ -1613,23 +1615,20 @@ void MainWindow::_loadHostExtensionContributions()
         _p->compareBar->toggleAutoClearB();
         return true;
     });
-    addBuiltIn({QStringLiteral("codex.captureFrame"), QStringLiteral("截图并发送到 Codex")}, [this](bool) {
+    addBuiltIn({QStringLiteral("view.captureFrame"), QStringLiteral("保存当前帧截图")}, [this](bool) {
         ViewerWidget* viewer = _p->viewer.data();
         if (!viewer) return false;
-        const QString root = QDir(QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation)).filePath(QStringLiteral("captures"));
+        const QString evidence = qApp->property("cgplay.automationBackground").toBool()
+            ? qEnvironmentVariable("CGPLAY_SMOKE_EVIDENCE_DIR") : QString();
+        const QString root = QDir(evidence.isEmpty()
+            ? QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation)
+            : evidence).filePath(QStringLiteral("captures"));
         QDir().mkpath(root);
         const QString path = QDir(root).filePath(QStringLiteral("frame_%1.png").arg(QDateTime::currentDateTimeUtc().toString(QStringLiteral("yyyyMMdd_hhmmss_zzz"))));
         const QPixmap frame = viewer->grab();
         if (frame.isNull() || !frame.save(path, "PNG")) return false;
         if (statusBar()) statusBar()->showMessage(QStringLiteral("当前帧已截图：%1").arg(path), 2500);
         return true;
-    });
-    addBuiltIn({QStringLiteral("codex.browserSnapshot"), QStringLiteral("浏览器快照")}, [this](bool) {
-        auto* workspace = findChild<QWidget*>(QStringLiteral("CodexAgentWorkspace"));
-        if (!workspace) return false;
-        bool captured = false;
-        const bool invoked = QMetaObject::invokeMethod(workspace, "captureBrowserSnapshot", Qt::DirectConnection, Q_RETURN_ARG(bool, captured));
-        return invoked && captured;
     });
     addBuiltIn({QStringLiteral("export.compareVideo"), QStringLiteral("导出 A/B 对比视频")}, [this](bool) {
         return _exportCompareVideo();
@@ -1993,7 +1992,6 @@ void MainWindow::_applyToolbarContributions()
     // TODO(Phase13-remove): Remove host-created fallback toolbar after annotation provider coverage reaches 100%.
     if (!_p->annoToolbar && !hasProviderToolbar && annotationFallbackAvailable) {
         _p->annoToolbar = new AnnotationToolbar(_p->reviewPanel);
-        _p->annoToolbar->setFixedHeight(98);
         _p->annoToolbar->setObjectName(QStringLiteral("AnnotationToolbar"));
         _p->annoToolbar->show();
         _p->reviewPanel->setToolsWidget(_p->annoToolbar);
@@ -2586,7 +2584,13 @@ void MainWindow::_connectSignals()
             const QString comparePath = _p->pendingComparePath;
             _p->pendingComparePath.clear();
             if (!comparePath.isEmpty()) _selectCompareB(comparePath);
-            if (autoPlay) _p->playbackCtrl->play();
+            if (autoPlay && _openingBeforeShow) {
+                QTimer::singleShot(0, this, [this, player] {
+                    if (_p->playbackCtrl->player() == player) _p->playbackCtrl->play();
+                });
+            } else if (autoPlay) {
+                _p->playbackCtrl->play();
+            }
         });
 #endif
     }
@@ -2603,13 +2607,19 @@ void MainWindow::_connectSignals()
     }
 
     // Playlist 鈫?open
-    connect(_p->playlist, &PlaylistPanel::shotActivated, this, [this](const QString& p){ openFile(p); });
+    connect(_p->playlist, &PlaylistPanel::shotActivated, this, &MainWindow::_openPlaylistItem);
     connect(_p->playlist, &PlaylistPanel::sequenceImportRequested, this, [this](const QString& p){ openFile(p); });
     auto closeIfCurrentWasRemoved = [this](const QStringList& paths) {
         if (_p->currentPath.isEmpty()) {
             return;
         }
         const QString current = QFileInfo(_p->currentPath).absoluteFilePath();
+        const auto* model = _p->playlist->model();
+        // Row removal already adjusted the playing index. A different row
+        // can reference the same file without owning the active player.
+        if (model->currentIndex() >= 0 &&
+            QFileInfo(model->shotAt(model->currentIndex()).path).absoluteFilePath() == current)
+            return;
         for (const QString& path : paths) {
             if (QFileInfo(path).absoluteFilePath() == current) {
                 _closeCurrentMedia();
@@ -2624,7 +2634,7 @@ void MainWindow::_connectSignals()
         _p->compareBar->setShotBLabel(QStringLiteral("--"));
         _p->compareBar->setCompareMode(0);
         _p->compareBar->show();
-        openFile(p);
+        _openPlaylistItem(p);
     });
     connect(_p->playlist, &PlaylistPanel::shotBSelected, this, [this](const QString& p){
         _selectCompareB(p);
@@ -2678,6 +2688,9 @@ void MainWindow::_connectReviewPanelSignals(ReviewPanel* panel)
     }
 
     QObject::disconnect(panel, nullptr, this, nullptr);
+    // Provider-owned panels already dispatch these actions. A second handler
+    // would add two notes or two undo entries for a single accepted dialog.
+    if (panel->property("cgplay.annotationActionsBound").toBool()) return;
     connect(panel, &ReviewPanel::jumpToFrame, this, [this](int f) {
         _p->playbackCtrl->seekToFrame(f);
     });
@@ -2685,6 +2698,10 @@ void MainWindow::_connectReviewPanelSignals(ReviewPanel* panel)
         if (auto* annotationService = resolveAnnotationService(_p->annotationService, _annoMgr.get())) {
             annotationService->selectAnnotation(id);
         }
+    });
+    connect(panel, &ReviewPanel::annotationDeleted, this, [this](const QString& id) {
+        if (auto* service = resolveAnnotationService(_p->annotationService, _annoMgr.get()))
+            service->removeAnnotation(id);
     });
     connect(panel, &ReviewPanel::annotationCommentEdited, this, [this](const QString& id, const QString& text) {
         if (auto* annotationService = resolveAnnotationService(_p->annotationService, _annoMgr.get())) {
@@ -2709,8 +2726,9 @@ void MainWindow::_connectAnnotationToolbarSignals(AnnotationToolbar* toolbar)
     }
 
     QObject::disconnect(toolbar, nullptr, this, nullptr);
+    connect(toolbar, &AnnotationToolbar::toolChanged, this, [this] { _onAnnotationModeToggled(true); });
+    if (toolbar->property("cgplay.annotationActionsBound").toBool()) return;
     connect(toolbar, &AnnotationToolbar::toolChanged, this, [this](int tool, QColor color) {
-        _onAnnotationModeToggled(true);
         if (auto* annotationService = resolveAnnotationService(_p->annotationService, _annoMgr.get())) {
             annotationService->setTool(tool);
             annotationService->setToolColor(color);

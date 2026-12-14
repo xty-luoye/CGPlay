@@ -27,7 +27,11 @@ class MediaFormatSupportContracts(unittest.TestCase):
     def test_ocio_scene_linear_is_default_for_unlabelled_exr(self) -> None:
         ocio = read("src/services/ocio/OcioManager.cpp")
         self.assertIn('QString input   = "scene_linear";', ocio)
-        self.assertIn('Keep the scene-linear role as the safe default for EXR', ocio)
+        exr = ocio.split("void OcioManager::applyExrSceneLinearDefaults()", 1)[1].split(
+            "void OcioManager::clearExrSceneLinearDefaults()", 1)[0]
+        self.assertLess(exr.index('_p->input = QStringLiteral("scene_linear")'),
+                        exr.index('getRoleColorSpace(OCIO::ROLE_SCENE_LINEAR)'))
+        self.assertIn('_p->input = QString::fromUtf8(sceneLinear)', exr)
         self.assertNotIn('csName.contains("ACEScg", Qt::CaseInsensitive)', ocio)
         self.assertIn("applyExrSceneLinearDefaults", ocio)
         self.assertIn("_p->userEnabled = true", ocio)
@@ -68,13 +72,14 @@ class MediaFormatSupportContracts(unittest.TestCase):
         playback = read("src/core/playback/PlaybackController.cpp")
         create_player = playback.index("void PlaybackController::_createPlayer")
         hint = playback.index("const bool hintedVpFamily", create_player)
-        first_timeline = playback.index("auto timeline = tl::Timeline::create", create_player)
+        first_timeline = playback.index("tl::Timeline::create(", create_player)
         self.assertLess(hint, first_timeline)
         self.assertIn("vpFamily && !hintedVpFamily", playback)
 
-    def test_video_open_does_not_scan_numbered_sequence_directory(self) -> None:
+    def test_timeline_open_never_scans_numbered_directory_on_ui_thread(self) -> None:
         timeline = read("src/features/timeline/TimelineWidget.cpp")
-        self.assertIn("MediaProbe::isStillImagePath(path)\n        ? MediaProbe::collectSequenceFiles(path)", timeline)
+        self.assertNotIn("MediaProbe::collectSequenceFiles", timeline)
+        self.assertIn("thumbTimer.setSingleShot(true)", timeline)
         self.assertIn("kThumbnailStartDelayMs = 500", timeline)
         self.assertIn("kThumbnailStartDelayMs = 500", read("src/features/playlist/PlaylistModel.cpp"))
 
@@ -102,15 +107,19 @@ class MediaFormatSupportContracts(unittest.TestCase):
         timeline = read("src/features/timeline/TimelineWidget.cpp")
         thumbnail = read("src/services/media/ThumbnailService.cpp")
         self.assertIn('ext == "png"', probe)
-        self.assertIn("MediaProbe::isStillImagePath(path)\n        ? MediaProbe::collectSequenceFiles(path)", timeline)
+        self.assertIn("watcher->setFuture(QtConcurrent::run(", timeline)
+        self.assertIn("MediaProbe::collectSequenceFiles(path)", thumbnail)
+        self.assertIn("probeStill(path, info)", probe)
         self.assertIn("if (MediaProbe::isStillImagePath(path))", thumbnail)
 
-    def test_normal_startup_keeps_codex_and_legacy_ai_lazy(self) -> None:
+    def test_normal_startup_excludes_retired_workbench_and_keeps_legacy_ai_lazy(self) -> None:
         runtime = read("src/ui/app/ApplicationRuntime.cpp")
-        self.assertIn("eagerCodexWorkspace = _codexWorkbenchSmokeMode", runtime)
-        self.assertIn("CodexLazyLoadButton", runtime)
-        self.assertIn("QTimer::singleShot(0, loadButton", runtime)
-        self.assertIn("if (codexDock->isVisible() && loadButton->isEnabled()) loadButton->click();", runtime)
+        self.assertNotIn("CodexAgentWorkspaceDock", runtime)
+        self.assertNotIn("CodexLazyLoadButton", runtime)
+        plugins = read("src/plugins/PluginManager.cpp")
+        retired = plugins.index('fileInfo.completeBaseName().compare(QStringLiteral("CGPlayCodexPlugin")')
+        self.assertRegex(plugins[retired:plugins.index("std::make_unique<QPluginLoader>", retired)],
+                         r'"CGPlayCodexPlugin"\), Qt::CaseInsensitive\) == 0\)\s+continue;')
         self.assertIn('QStringLiteral("main.ready")', runtime)
 
         application = read("src/ui/app/Application.cpp")

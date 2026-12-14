@@ -1,5 +1,6 @@
 #pragma once
 // CGPlay ReviewPanel.h — Phase 6: Comment Cards + QTabWidget
+#include "AnnotationItem.h"
 #include <QWidget>
 #include <QTabWidget>
 #include <QTreeWidget>
@@ -16,7 +17,6 @@
 
 namespace cgplay {
 
-struct AnnotationItem;
 class AnnotationManager;
 
 class ReviewPanel : public QWidget
@@ -40,6 +40,7 @@ Q_SIGNALS:
 
 protected:
     void paintEvent(QPaintEvent* event) override;
+    void resizeEvent(QResizeEvent* event) override;
     bool eventFilter(QObject* obj, QEvent* event) override;
 
 private:
@@ -65,6 +66,9 @@ private:
     QLineEdit*    _search        = nullptr;
     QComboBox*    _statusFilter  = nullptr;
     QComboBox*    _sortCombo     = nullptr;
+    QBoxLayout*   _filterRow     = nullptr;
+    QVBoxLayout*  _toolsSectionLayout = nullptr;
+    bool          _compactReview = false;
     QScrollArea*  _scrollArea    = nullptr;
     QWidget*      _cardContainer = nullptr;
     QVBoxLayout*  _cardLayout    = nullptr;

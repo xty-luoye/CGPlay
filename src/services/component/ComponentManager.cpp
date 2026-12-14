@@ -13,6 +13,7 @@
 #include <QDateTime>
 #include <QEventLoop>
 #include <QFile>
+#include <QSaveFile>
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -114,6 +115,16 @@ QString ComponentManager::manifestUrl() const
 
 bool ComponentManager::refreshRemoteManifest(QString* error)
 {
+    return _refreshRemoteManifest(nullptr, error);
+}
+
+bool ComponentManager::refreshRemoteManifest(JobContext& context, QString* error)
+{
+    return _refreshRemoteManifest(&context, error);
+}
+
+bool ComponentManager::_refreshRemoteManifest(JobContext* context, QString* error)
+{
     const QStringList urls = _resolveManifestUrls();
     if (urls.isEmpty()) {
         return false;
@@ -121,10 +132,15 @@ bool ComponentManager::refreshRemoteManifest(QString* error)
 
     QStringList errors;
     for (const QString& url : urls) {
+        if (context && context->shouldStop()) break;
         writeComponentLog(QStringLiteral("refresh manifest: %1").arg(url));
         QByteArray json;
         QString downloadError;
-        if (!DownloadService::instance().downloadBytesFromUrls({url}, &json, nullptr, &downloadError)) {
+        auto& downloads = DownloadService::instance();
+        const bool downloaded = context
+            ? downloads.downloadBytesForJob(url, json, &downloadError, *context)
+            : downloads.downloadBytesFromUrls({url}, &json, nullptr, &downloadError);
+        if (!downloaded) {
             writeComponentLog(QStringLiteral("manifest failed: %1").arg(downloadError));
             errors.push_back(downloadError);
             continue;
@@ -137,11 +153,11 @@ bool ComponentManager::refreshRemoteManifest(QString* error)
             continue;
         }
 
-        QFile cacheFile(manifestCachePath());
+        QSaveFile cacheFile(manifestCachePath());
         QDir().mkpath(QFileInfo(cacheFile).absolutePath());
-        if (cacheFile.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-            cacheFile.write(json);
-            cacheFile.close();
+        if (!cacheFile.open(QIODevice::WriteOnly) || cacheFile.write(json) != json.size() ||
+            !cacheFile.commit()) {
+            writeComponentLog(QStringLiteral("manifest cache write failed: %1").arg(cacheFile.errorString()));
         }
         writeComponentLog(QStringLiteral("manifest refreshed ok: %1").arg(url));
         return true;

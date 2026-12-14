@@ -1,7 +1,6 @@
 // CGPlay TimelineWidget - Filmstrip Timeline with Marker + Thumbnail + Frame tracks
 #include "TimelineWidget.h"
 #include "annotation/ReviewExport.h"
-#include "media/MediaProbe.h"
 #include "media/ThumbnailService.h"
 #include "playback/api/IPlaybackService.h"
 #include "playback/api/Timecode.h"
@@ -9,7 +8,6 @@
 #include "common/jobs/JobSystem.h"
 
 #include <QtConcurrent>
-#include <QFileInfo>
 #include <QFutureWatcher>
 #include <QElapsedTimer>
 #include <QApplication>
@@ -25,7 +23,6 @@
 #include <QDragEnterEvent>
 #include <QDropEvent>
 #include <QMimeData>
-#include <QRegularExpression>
 #include <QTimer>
 #include <QToolButton>
 #include <cmath>
@@ -492,8 +489,7 @@ struct TimelineWidget::Private {
     int curFrame = 0;
     int total = 1;
     QString mediaPath;
-    int firstDisplayFrame = -1;
-    int lastDisplayFrame = -1;
+    QTimer thumbTimer;
     int thumbSerial = 0;
     int thumbTotal = 0;
     QFutureWatcher<QVector<TimelineThumb>>* thumbWatcher = nullptr;
@@ -510,6 +506,9 @@ TimelineWidget::TimelineWidget(std::shared_ptr<IPlaybackService> pb, QWidget* pa
     , _p(std::make_unique<Private>())
 {
     _p->playback = std::move(pb);
+    _p->thumbTimer.setSingleShot(true);
+    _p->thumbTimer.setInterval(kThumbnailStartDelayMs);
+    connect(&_p->thumbTimer, &QTimer::timeout, this, &TimelineWidget::_startThumbnailBuild);
     setFixedHeight(kTotalH + 30);
     setAcceptDrops(true);
     setAttribute(Qt::WA_StyledBackground, true);
@@ -594,11 +593,10 @@ void TimelineWidget::_onFrameChanged(int frame, int total)
     if (_p->bar) {
         _p->bar->updateFrameVisual(frame, _p->total, _p->playback ? _p->playback->fps() : 24.0);
     }
-    if (!_p->mediaPath.isEmpty() && _p->thumbTotal != _p->total) {
-        const int serial = _p->thumbSerial;
-        QTimer::singleShot(kThumbnailStartDelayMs, this, [this, serial] {
-            if (serial == _p->thumbSerial) _startThumbnailBuild();
-        });
+    // Keep one deadline while playback advances. Restarting it on each
+    // frame would postpone the first thumbnail build indefinitely.
+    if (_p->thumbTotal != _p->total && !_p->thumbTimer.isActive()) {
+        _p->thumbTimer.start();
     }
     _refreshProgressDisplay();
 }
@@ -641,6 +639,7 @@ void TimelineWidget::_refreshProgressDisplay()
 
 void TimelineWidget::setMediaPath(const QString& path)
 {
+    _p->thumbTimer.stop();
     ++_p->thumbSerial;
     if (_p->thumbWatcher) {
         if (_p->thumbJob) {
@@ -654,15 +653,8 @@ void TimelineWidget::setMediaPath(const QString& path)
 
     _p->mediaPath = path;
     _p->thumbMediaPath = path;
-    _p->firstDisplayFrame = -1;
-    _p->lastDisplayFrame = -1;
-    const auto sequence = MediaProbe::isStillImagePath(path)
-        ? MediaProbe::collectSequenceFiles(path)
-        : QVector<SequenceFrame>{};
-    if (!sequence.isEmpty()) {
-        _p->firstDisplayFrame = sequence.front().frameNumber;
-        _p->lastDisplayFrame = sequence.back().frameNumber;
-    }
+    // The timeline displays relative playback frames. Only the thumbnail
+    // worker needs the source directory's numbered file list.
     _p->thumbTotal = 0;
     _p->thumbFps = 0.0;
     _p->thumbRequestSettings = {};
@@ -679,10 +671,7 @@ void TimelineWidget::setMediaPath(const QString& path)
     _p->curFrame = 0;
     _p->total = 1;
     _refreshProgressDisplay();
-    const int serial = _p->thumbSerial;
-    QTimer::singleShot(kThumbnailStartDelayMs, this, [this, serial] {
-        if (serial == _p->thumbSerial) _startThumbnailBuild();
-    });
+    if (!path.isEmpty()) _p->thumbTimer.start();
 }
 
 void TimelineWidget::setPreviewTransformSettings(const OcioManager::PreviewTransformSettings& settings)
@@ -695,11 +684,8 @@ void TimelineWidget::setPreviewTransformSettings(const OcioManager::PreviewTrans
         return;
     }
     _p->previewSettings = settings;
-    if (!_p->mediaPath.isEmpty()) {
-        const int serial = _p->thumbSerial;
-        QTimer::singleShot(kThumbnailStartDelayMs, this, [this, serial] {
-            if (serial == _p->thumbSerial) _startThumbnailBuild();
-        });
+    if (!_p->mediaPath.isEmpty() && !_p->thumbTimer.isActive()) {
+        _p->thumbTimer.start();
     }
 }
 

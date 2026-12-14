@@ -456,6 +456,10 @@ void ViewerWidget::changeEvent(QEvent* event)
 void ViewerWidget::_applyRuntimeTheme()
 {
     if (!_p) return;
+    // Palette notifications can repeat while polishing the widget hierarchy.
+    const auto applyStyle = [](QWidget* widget, const QString& css) {
+        if (widget->styleSheet() != css) widget->setStyleSheet(css);
+    };
     const QColor toolbar = runtimeThemeColor("cgplay.toolbarColor", QColor(kButtonFill));
     const QColor panel = runtimeThemeColor("cgplay.panelColor", toolbar);
     const QColor viewer = runtimeThemeColor("cgplay.viewerColor", QColor(kViewerBg));
@@ -465,35 +469,35 @@ void ViewerWidget::_applyRuntimeTheme()
         QColor toolbarSurface = toolbar;
         toolbarSurface.setAlpha(qRound(
             qBound(0, runtimeInt("cgplay.toolbarOpacity", 92), 100) * 255.0 / 100.0));
-        _p->toolbar->setStyleSheet(QStringLiteral("#viewerChrome{background:%1;border-bottom:1px solid %2;}")
+        applyStyle(_p->toolbar, QStringLiteral("#viewerChrome{background:%1;border-bottom:1px solid %2;}")
             .arg(colorCss(toolbarSurface), colorCss(border)));
     }
     if (_p->shotLabel) {
-        _p->shotLabel->setStyleSheet(QStringLiteral("color:%1;font-size:12px;font-weight:600;background:transparent;").arg(colorCss(text)));
+        applyStyle(_p->shotLabel, QStringLiteral("color:%1;font-size:12px;font-weight:600;background:transparent;").arg(colorCss(text)));
     }
     if (auto* titleChip = findChild<QWidget*>(QStringLiteral("viewerTitleChip"))) {
-        titleChip->setStyleSheet(QStringLiteral("QWidget#viewerTitleChip{background:%1;border:1px solid %2;border-radius:8px;}")
+        applyStyle(titleChip, QStringLiteral("QWidget#viewerTitleChip{background:%1;border:1px solid %2;border-radius:8px;}")
             .arg(colorCss(blendThemeColor(toolbar, viewer, 82)), colorCss(runtimeThemeColor("cgplay.accentColor", QColor(kAccent)))));
     }
     if (auto* closeGlyph = findChild<QLabel*>(QStringLiteral("viewerCloseGlyph"))) {
-        closeGlyph->setStyleSheet(QStringLiteral("color:%1;font-size:12px;font-weight:600;background:transparent;")
+        applyStyle(closeGlyph, QStringLiteral("color:%1;font-size:12px;font-weight:600;background:transparent;")
             .arg(colorCss(runtimeThemeColor("cgplay.accentColor", QColor(kAccent)))));
     }
     if (_p->zoomLabel) {
-        _p->zoomLabel->setStyleSheet(QStringLiteral("color:%1;font-size:11px;font-weight:700;background:transparent;").arg(colorCss(text)));
+        applyStyle(_p->zoomLabel, QStringLiteral("color:%1;font-size:11px;font-weight:700;background:transparent;").arg(colorCss(text)));
     }
     if (_p->timecodeLabel) {
-        _p->timecodeLabel->setStyleSheet(QStringLiteral(
+        applyStyle(_p->timecodeLabel, QStringLiteral(
             "QLabel{color:%1;background:%2;border:1px solid %3;border-radius:8px;padding:6px 12px;font-family:Consolas,'Courier New',monospace;font-size:16px;font-weight:700;}")
             .arg(colorCss(text), colorCss(blendThemeColor(runtimeThemeColor("cgplay.timelineColor", panel), viewer, 86)), colorCss(border)));
     }
     for (auto* separator : findChildren<QFrame*>(QStringLiteral("viewerToolbarSeparator"))) {
-        separator->setStyleSheet(QStringLiteral("background:%1;border:0;").arg(colorCss(border)));
+        applyStyle(separator, QStringLiteral("background:%1;border:0;").arg(colorCss(border)));
     }
     for (auto* button : findChildren<QToolButton*>()) {
         if (button->property("cgplay.customStyleApplied").toBool()) continue;
         const bool textButton = !button->text().isEmpty();
-        button->setStyleSheet(textButton ? _textToolButtonStyle() : _toolButtonStyle());
+        applyStyle(button, textButton ? _textToolButtonStyle() : _toolButtonStyle());
     }
     update();
     if (_p->viewport) _p->viewport->update();

@@ -413,28 +413,10 @@ add_library(CGPlayQuickLookPlugin MODULE
     plugins/quicklook/QuickLookPlugin.cpp
     plugins/quicklook/QuickLookPlugin.h
 )
-add_library(CGPlayCodexPlugin MODULE
-    plugins/codex/CodexPlugin.cpp
-    plugins/codex/CodexPlugin.h
-    plugins/codex/CodexPluginSupport.cpp
-    plugins/codex/CodexPluginSupport.h
-    plugins/codex/CodexPluginTools.cpp
-    plugins/codex/CodexPluginWorkspace.cpp
-    plugins/codex/CodexAgentWorkspace.cpp
-    plugins/codex/CodexAgentWorkspace.h
-    plugins/codex/LocalCodexOrchestrator.cpp
-    plugins/codex/LocalCodexOrchestrator.h
-    services/agent/CodexAppServerSession.cpp
-    services/agent/CodexAppServerSession.h
-    common/jobs/JobSystem.cpp
-    common/jobs/JobSystem.h
-)
-
 add_dependencies(CGPlay
     CGPlayAnnotationPlugin
     CGPlayOcioPlugin
     CGPlayQuickLookPlugin
-    CGPlayCodexPlugin
 )
 
 set(CGPLAY_INCLUDE_DIRS
@@ -453,7 +435,6 @@ target_include_directories(CGPlayQuickLook PRIVATE ${CGPLAY_INCLUDE_DIRS})
 target_include_directories(CGPlayAnnotationPlugin PRIVATE ${CGPLAY_INCLUDE_DIRS})
 target_include_directories(CGPlayOcioPlugin PRIVATE ${CGPLAY_INCLUDE_DIRS})
 target_include_directories(CGPlayQuickLookPlugin PRIVATE ${CGPLAY_INCLUDE_DIRS})
-target_include_directories(CGPlayCodexPlugin PRIVATE ${CGPLAY_INCLUDE_DIRS})
 
 set(TLRENDER_INCLUDE_HINTS
     "${TLRENDER_SOURCE_DIR}/lib"
@@ -498,15 +479,10 @@ target_link_libraries(CGPlayQuickLook PRIVATE
 target_link_libraries(CGPlayAnnotationPlugin PRIVATE Qt6::Core Qt6::Gui Qt6::Widgets)
 target_link_libraries(CGPlayOcioPlugin PRIVATE Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Concurrent)
 target_link_libraries(CGPlayQuickLookPlugin PRIVATE Qt6::Core Qt6::Gui Qt6::Widgets Qt6::OpenGL Qt6::OpenGLWidgets Qt6::Concurrent Qt6::Network OpenGL::GL)
-target_link_libraries(CGPlayCodexPlugin PRIVATE CGPlayTheme Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Concurrent Qt6::Network Qt6::WebEngineWidgets)
-if(WIN32)
-    target_link_libraries(CGPlayCodexPlugin PRIVATE crypt32)
-endif()
 
 target_compile_definitions(CGPlayAnnotationPlugin PRIVATE CGPLAY_BUILD_QT_PLUGIN)
 target_compile_definitions(CGPlayOcioPlugin PRIVATE CGPLAY_BUILD_QT_PLUGIN)
 target_compile_definitions(CGPlayQuickLookPlugin PRIVATE CGPLAY_BUILD_QT_PLUGIN)
-target_compile_definitions(CGPlayCodexPlugin PRIVATE CGPLAY_BUILD_QT_PLUGIN)
 
 if(CGPLAY_USE_TLRENDER)
     foreach(tl_target
@@ -659,6 +635,22 @@ if(NOT CGPLAY_USE_TLRENDER)
 endif()
 
 if(WIN32)
+    # An Explorer handoff exits before opening media. Let the first actual
+    # decoder call load the DLLs selected by this build's native FFmpeg SDK.
+    if(MSVC AND CGPLAY_USE_TLRENDER)
+        foreach(codec IN ITEMS avcodec avformat avutil swscale swresample)
+            file(GLOB codec_dlls "${CGPLAY_FFMPEG_INSTALL_DIR}/bin/${codec}-*.dll")
+            list(LENGTH codec_dlls codec_dll_count)
+            if(codec_dll_count EQUAL 1)
+                get_filename_component(codec_dll "${codec_dlls}" NAME)
+                target_link_options(CGPlay PRIVATE "/DELAYLOAD:${codec_dll}")
+                if(codec STREQUAL "avformat")
+                    target_compile_definitions(CGPlay PRIVATE CGPLAY_STANDBY_AVFORMAT_DLL="${codec_dll}")
+                endif()
+            endif()
+        endforeach()
+        target_link_libraries(CGPlay PRIVATE delayimp)
+    endif()
     target_link_libraries(CGPlay PRIVATE pdh)
     target_link_libraries(CGPlay PRIVATE psapi)
     target_link_libraries(CGPlay PRIVATE crypt32)
@@ -682,7 +674,6 @@ if(WIN32)
     target_compile_options(CGPlayAnnotationPlugin PRIVATE /utf-8)
     target_compile_options(CGPlayOcioPlugin PRIVATE /utf-8)
     target_compile_options(CGPlayQuickLookPlugin PRIVATE /utf-8)
-    target_compile_options(CGPlayCodexPlugin PRIVATE /utf-8)
 endif()
 
 if(WIN32)
@@ -870,7 +861,7 @@ if(WIN32 AND TARGET Qt6::Concurrent)
     endif()
 endif()
 
-foreach(_plugin_target CGPlayAnnotationPlugin CGPlayOcioPlugin CGPlayQuickLookPlugin CGPlayCodexPlugin)
+foreach(_plugin_target CGPlayAnnotationPlugin CGPlayOcioPlugin CGPlayQuickLookPlugin)
     set_target_properties(${_plugin_target} PROPERTIES
         LIBRARY_OUTPUT_DIRECTORY "${CGPLAY_PLUGIN_OUTPUT_DIR}"
         LIBRARY_OUTPUT_DIRECTORY_RELEASE "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/Release/plugins"

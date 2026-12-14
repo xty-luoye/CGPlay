@@ -7,6 +7,8 @@
 #include <QColor>
 #include <QVector>
 
+class QGridLayout;
+
 namespace cgplay {
 
 class AnnotationToolbar : public QWidget
@@ -38,12 +40,18 @@ Q_SIGNALS:
     void deleteRequested();
     void visibilityToggled(bool visible);
 
+protected:
+    void resizeEvent(QResizeEvent* event) override;
+
 private:
     void _onToolClicked(int tool);
     void _pickColor();
     void _updateColorIndicator();
 
     QVector<QPushButton*> _buttons;
+    QVector<QPushButton*> _colors;
+    QGridLayout* _toolGrid = nullptr;
+    QGridLayout* _colorGrid = nullptr;
     QLabel* _colorIndicator = nullptr;
     Tool    _currentTool = Select;
     QColor  _currentColor = QColor(255, 0, 0);

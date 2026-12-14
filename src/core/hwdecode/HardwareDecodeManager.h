@@ -71,6 +71,8 @@ public:
 
     // ── 探测 ──────────────────────────────────────────────────────
     void probe();                           // 探测 CPU + GPU 能力
+    static std::vector<GpuInfo> enumerateAdapters();
+    void applyAdapterInventory(std::vector<GpuInfo> adapters);
     bool isAvailable() const { return _available; }
     bool isProbed()     const { return _probed; }
 
@@ -81,8 +83,10 @@ public:
     // ── 配置 ──────────────────────────────────────────────────────
     HwAccelType hwAccelType()          const { return _hwType; }
     void        setHwAccelType(HwAccelType t);
-    // The bundled tlRender FFmpeg reader has no hardware-device/context path.
-    // Keep the saved request separate from the verified running backend.
+    // Adapter inventory cannot prove which backend a particular player uses.
+    // Auto delegates device selection and fallback to the native reader.
+    static bool canRequest(HwAccelType type);
+    bool shouldTryHardware(const QString& codec, const QString& pixels, int width, int height) const;
     bool        isEnabled()            const { return false; }
     bool        supportsAccelType(HwAccelType t) const { return t == HwAccelType::None; }
     QString     requestedAccelName() const { return hwAccelName(_hwType); }
@@ -107,7 +111,6 @@ Q_SIGNALS:
     void hwAccelChanged(HwAccelType type);
 
 private:
-    void _probeWindows();    // D3D/DXGI GPU 探测
     void _probeCpu();        // CPU 特性探测
     void _loadSettings();
     void _saveSettings();

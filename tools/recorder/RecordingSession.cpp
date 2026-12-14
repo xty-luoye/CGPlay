@@ -489,7 +489,17 @@ void RecordingSession::command(obs_data_t* value) {
         bool pause = name == "pause";
         if ((pause && state == "Paused") || (!pause && state == "Recording")) return;
         if ((state != "Recording" && state != "Paused") || !obs_output_can_pause(output) || !obs_output_pause(output, pause)) throw std::runtime_error("pause-not-available");
+        // OBS rounds both edges to video frames. If a rapid resume (also
+        // implicit in Stop) lands in the same audio block as Pause, OBS can
+        // discard every subsequent block while waiting for a missed edge.
+        // Acknowledge immediately, but serialize the next command past one
+        // frame plus a 1024-sample mixer block. Include sidecar I/O in the wait.
+        const auto pauseAt = os_gettime_ns();
         transition(pause ? "Paused" : "Recording");
+        if (pause) {
+            const auto readyAt = pauseAt + recordingFrameTimeNs(1, fps) + recordingFrameTimeNs(1024, 48000);
+            if (os_gettime_ns() < readyAt) os_sleepto_ns(readyAt);
+        }
     } else if (name == "setAudio") { audio(value); protocol.emit("audio", state); }
     else if (name == "crop" && cropEnabled) {
         try { crop(value); }
@@ -538,13 +548,23 @@ void RecordingSession::poll() {
         // libobs emits "stop" before end_data_capture_thread has disconnected
         // its encoders and cleared active. Releasing an active output here can
         // force-stop it again and reset the event that its first stop just set.
-        if (stopSignal.load(std::memory_order_acquire) && output && obs_output_active(output)) {
+        const bool muxStopped = stopSignal.load(std::memory_order_acquire);
+        // OBS drains packets up to the timestamp passed to obs_output_stop.
+        // Under encoder overload, accepting unbounded newer frames can starve
+        // the thread disconnecting x264 from the video queue. Leave a tail for
+        // interleaved AAC packets, then pause input beyond the mux cutoff. Keep
+        // the graphics thread running until OBS releases its resources.
+        if (output && stoppingRequested && os_gettime_ns() - stoppingAt >= 250000000ULL &&
+            obs_output_active(output) && !obs_output_paused(output) &&
+            obs_get_video() && video_output_get_skipped_frames(obs_get_video()) > 0)
+            obs_output_pause(output, true);
+        if (muxStopped && output && obs_output_active(output)) {
             if (!stoppingRequested) {
                 stoppingRequested = true; stoppingAt = os_gettime_ns();
                 watchdogDeadline.store(GetTickCount64() + 25000);
                 transition("Stopping");
             }
-        } else if (stopSignal.load(std::memory_order_acquire)) {
+        } else if (muxStopped) {
             if (stopCode.load() != OBS_OUTPUT_SUCCESS && error.empty()) error = "output-stop-error:" + std::to_string(stopCode.load());
             transition("Finalizing");
             cleanup(); terminal = true;

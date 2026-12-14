@@ -2,6 +2,7 @@
 #include "services/platform/WindowsFileAssociations.h"
 #include "media/ThumbnailDiskCache.h"
 #include <QListWidget>
+#include <QMenu>
 #include <QStandardItemModel>
 #include <QScopeGuard>
 #include <QTabBar>
@@ -215,17 +216,39 @@ QJsonArray MainWindow::_runSettingsSmokeChecks()
     auto* hardwareRequest = dialog->findChild<QComboBox*>(QStringLiteral("hardwareDecodeRequest"));
     auto* hardwareStatus = dialog->findChild<QLabel*>(QStringLiteral("hardwareDecodeStatus"));
     auto* hardwareModel = hardwareRequest ? qobject_cast<QStandardItemModel*>(hardwareRequest->model()) : nullptr;
-    bool onlySoftwareEnabled = hardwareModel && hardwareRequest->count() == static_cast<int>(HwAccelType::Auto) + 1;
+    bool decodeChoices = hardwareModel && hardwareRequest->count() == static_cast<int>(HwAccelType::Auto) + 1;
     if (hardwareModel) for (int index = 0; index < hardwareRequest->count(); ++index)
-        onlySoftwareEnabled = onlySoftwareEnabled && hardwareModel->item(index) &&
-            hardwareModel->item(index)->isEnabled() == (index == static_cast<int>(HwAccelType::None));
+        decodeChoices = decodeChoices && hardwareModel->item(index) &&
+            hardwareModel->item(index)->isEnabled() ==
+                HardwareDecodeManager::canRequest(static_cast<HwAccelType>(index));
     auto* application = qobject_cast<Application*>(qApp);
     const auto hw = application ? application->hwDecodeManager() : nullptr;
-    add(QStringLiteral("Settings requested decoder and verified software backend"), onlySoftwareEnabled && hw &&
-        !hw->isEnabled() && hw->currentAccelFFmpeg().isEmpty() && hardwareStatus &&
-        hardwareStatus->text().contains(QStringLiteral("软件（CPU）")) &&
+    auto* decodeMenu = findChild<QMenu*>(QStringLiteral("videoDecodeMenu"));
+    QAction* software = nullptr;
+    QAction* automatic = nullptr;
+    if (decodeMenu) for (auto* action : decodeMenu->actions()) {
+        if (!action->data().isValid()) continue;
+        const auto type = static_cast<HwAccelType>(action->data().toInt());
+        decodeChoices &= action->isEnabled() == HardwareDecodeManager::canRequest(type);
+        if (type == HwAccelType::None) software = action;
+        if (type == HwAccelType::Auto) automatic = action;
+    }
+    bool synchronized = false;
+    if (hw && software && automatic && hardwareRequest && software->isEnabled() && automatic->isEnabled()) {
+        const auto savedRequest = hw->hwAccelType();
+        software->trigger();
+        synchronized = software->isChecked() && !automatic->isChecked() &&
+            hw->hwAccelType() == HwAccelType::None && hardwareRequest->currentData().toInt() == int(HwAccelType::None);
+        hardwareRequest->activated(hardwareRequest->findData(int(HwAccelType::Auto)));
+        synchronized &= automatic->isChecked() && !software->isChecked() &&
+            hw->hwAccelType() == HwAccelType::Auto && hardwareRequest->currentData().toInt() == int(HwAccelType::Auto);
+        hw->setHwAccelType(savedRequest);
+    }
+    add(QStringLiteral("Decoder menu and settings agree on supported requests"), decodeChoices && synchronized && hw &&
+        hardwareStatus && hardwareStatus->text().contains(QStringLiteral("软件（CPU）")) &&
         hardwareRequest->currentData().toInt() == static_cast<int>(hw->hwAccelType()),
-        {{"requested", hw ? hw->requestedAccelName() : QString()}, {"actual", hw ? hw->currentAccelName() : QString()}});
+        {{"requested", hw ? hw->requestedAccelName() : QString()}, {"menuSync", synchronized},
+         {"status", hardwareStatus ? hardwareStatus->text() : QString()}});
 
     auto* diskControls = dialog->findChild<QWidget*>(QStringLiteral("ThumbnailDiskCacheSettings"));
     auto* diskChoose = dialog->findChild<QPushButton*>(QStringLiteral("thumbnailCacheChooseDirectory"));

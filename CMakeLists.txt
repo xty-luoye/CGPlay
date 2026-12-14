@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(CGPlay VERSION 1.0.8.02 LANGUAGES CXX)
+project(CGPlay VERSION 1.0.8.03 LANGUAGES CXX)
 
 if(NOT DEFINED CMAKE_CXX_STANDARD)
     set(CMAKE_CXX_STANDARD 20)
@@ -55,7 +55,6 @@ find_package(OpenGL REQUIRED)
 # Qt6
 find_package(Qt6 REQUIRED COMPONENTS
     Core Gui Widgets OpenGL OpenGLWidgets Concurrent Network)
-find_package(Qt6 REQUIRED COMPONENTS WebEngineWidgets)
 
 # Select OCIO before creating GPU consumers. Its headers must precede the legacy
 # general include prefix; linking a new library with the old GPU headers is unsafe.

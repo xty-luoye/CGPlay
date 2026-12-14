@@ -85,10 +85,15 @@ struct Synthetic {
                 videoFrames.fetch_add(1);
             }
             ++count;
-            // Match OBS's monotonic clock and precision. Windows coarse CV
-            // waits can starve 10ms tone blocks and insert a silent mixer block.
-            // Stop/join waits at most one source period (10ms audio, 33ms video).
-            os_sleepto_ns(epoch + recordingFrameTimeNs(audio ? count * 480 : count, audio ? 48000 : 30));
+            // Keep four 10 ms tone blocks ready for the 1024-sample mixer.
+            // A delayed producer wakeup must not insert a silent block into a
+            // deterministic recording. Only the wakeup moves, never the sample
+            // clock, the video cadence or the real device capture path.
+            constexpr uint64_t leadBlocks = 4;
+            if (audio && count <= leadBlocks) continue;
+            const uint64_t wake = audio ? recordingFrameTimeNs((count - leadBlocks) * 480, 48000)
+                                        : recordingFrameTimeNs(count, 30);
+            os_sleepto_ns(epoch + wake);
         }
         if (!audio) obs_source_output_video(source, nullptr);
         liveThreads.fetch_sub(1);

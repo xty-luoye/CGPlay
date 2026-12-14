@@ -4,11 +4,12 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-ARTIFACT = ROOT / 'tests/artifacts/migration_1_0_8_20261025/remaining_optimizations/disk_cache_validation'
+ARTIFACT = Path(os.environ.get('CGPLAY_CACHE_TEST_ARTIFACT', ROOT / 'tests/artifacts/migration_1_0_8_20261025/remaining_optimizations/disk_cache_validation'))
 NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 FILES = ['src/services/media/ThumbnailDiskCache.cpp', 'src/services/media/ThumbnailDiskCache.h',
          'src/features/settings/ThumbnailCacheSettings.cpp', 'src/features/settings/ThumbnailCacheSettings.h',
@@ -137,8 +138,26 @@ int main(int argc,char**argv){
             for(int i=1;i<=static_cast<int>(HwAccelType::Auto);++i)supported=supported&&!hw.supportsAccelType(static_cast<HwAccelType>(i));
             for(const auto& gpu:hw.gpus())supported=supported&&!gpu.supportsNvdec&&!gpu.supportsAmf&&!gpu.supportsQuickSync&&!gpu.supportsD3d11va&&!gpu.supportsDxva2;
             add("GPU name never proves decoder support",supported);
+            add("explicit vendor is not silently mapped to automatic",
+                !hw.shouldTryHardware("hevc","yuv420p10le",7680,4320) && !hw.canRequest(HwAccelType::NVDEC));
             hw.setHwAccelType(static_cast<HwAccelType>(99));add("invalid enum rejected",hw.hwAccelType()==HwAccelType::NVDEC);
-            hw.setHwAccelType(HwAccelType::None);add("software request explicit",hw.fallbackReason().isEmpty()&&!hw.isEnabled());}
+            hw.setHwAccelType(HwAccelType::Auto);
+            add("automatic eligible 10-bit 420, landscape and portrait",
+                hw.canRequest(HwAccelType::Auto) && hw.shouldTryHardware("hevc","yuv420p10le",7680,4320) &&
+                hw.shouldTryHardware("HEVC","yuv420p10le",4320,7680) && !hw.isEnabled());
+            add("unsupported stream formats stay on software",
+                !hw.shouldTryHardware("h264","yuv420p10le",7680,4320) &&
+                !hw.shouldTryHardware("hevc","yuv420p",7680,4320) &&
+                !hw.shouldTryHardware("hevc","yuv422p10le",7680,4320) &&
+                !hw.shouldTryHardware("hevc","yuv444p10le",7680,4320) &&
+                !hw.shouldTryHardware("hevc","",7680,4320));
+            add("unsupported sizes and 4K stay on software",
+                !hw.shouldTryHardware("hevc","yuv420p10le",4096,2160) &&
+                !hw.shouldTryHardware("hevc","yuv420p10le",7680,0) &&
+                !hw.shouldTryHardware("hevc","yuv420p10le",7680,4319) &&
+                !hw.shouldTryHardware("hevc","yuv420p10le",16384,8640));
+            hw.setHwAccelType(HwAccelType::None);add("software request explicit",hw.fallbackReason().isEmpty() &&
+                !hw.shouldTryHardware("hevc","yuv420p10le",7680,4320) && !hw.isEnabled());}
         {HardwareDecodeManager reloaded;add("isolated request persisted",reloaded.hwAccelType()==HwAccelType::None);}
     }else if(mode=="ui"){
         const int font=QFontDatabase::addApplicationFont("C:/Windows/Fonts/msyh.ttc");
@@ -181,9 +200,13 @@ def _build():
     ARTIFACT.mkdir(parents=True, exist_ok=True)
     source, build = ARTIFACT / 'source', ARTIFACT / 'build'
     source.mkdir(exist_ok=True)
-    cache = (ROOT / 'build_win_full/CMakeCache.txt').read_text(encoding='utf-8')
-    qt = Path(re.search(r'^Qt6_DIR:[^=]*=(.+)$', cache, re.MULTILINE).group(1).strip()).parents[2]
+    if os.environ.get('CGPLAY_TEST_QT_ROOT'):
+        qt = Path(os.environ['CGPLAY_TEST_QT_ROOT'])
+    else:
+        cache = (ROOT / 'build_win_full/CMakeCache.txt').read_text(encoding='utf-8')
+        qt = Path(re.search(r'^Qt6_DIR:[^=]*=(.+)$', cache, re.MULTILINE).group(1).strip()).parents[2]
     digest = hashlib.sha256(RUNNER.encode('utf-8'))
+    digest.update(qt.as_posix().encode('utf-8'))
     for file in FILES:
         digest.update((ROOT / file).read_bytes())
     stamp = build / 'source.sha256'
@@ -194,6 +217,7 @@ def _build():
         cmake += 'add_executable(thumbnail_cache_contracts runner.cpp ' + ' '.join('"' + (ROOT / f).as_posix() + '"' for f in FILES) + ')\n'
         cmake += 'target_include_directories(thumbnail_cache_contracts PRIVATE ' + ' '.join('"' + (ROOT / f).as_posix() + '"' for f in ['src', 'src/common', 'src/services', 'src/core']) + ')\n'
         cmake += 'target_compile_options(thumbnail_cache_contracts PRIVATE /utf-8)\ntarget_link_libraries(thumbnail_cache_contracts PRIVATE Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Concurrent user32)\n'
+        cmake += 'target_compile_definitions(thumbnail_cache_contracts PRIVATE CGPLAY_HAS_TLRENDER=1)\n'
         (source / 'CMakeLists.txt').write_text(cmake, encoding='utf-8')
         for label, args in [('configure', ['cmake', '-S', str(source), '-B', str(build), '-G', 'Visual Studio 17 2022', '-A', 'x64', '-DCMAKE_PREFIX_PATH=' + qt.as_posix()]),
                             ('build', ['cmake', '--build', str(build), '--config', 'Release', '--parallel', '2'])]:
@@ -201,6 +225,8 @@ def _build():
             (ARTIFACT / (label + '.log')).write_bytes(result.stdout + result.stderr)
             if result.returncode:
                 raise AssertionError((result.stdout + result.stderr)[-7000:])
+        for name in ('Core','Gui','Widgets','Concurrent'):
+            shutil.copy2(qt/'bin'/f'Qt6{name}.dll', exe.parent)
         stamp.write_text(digest.hexdigest())
     return exe, qt
 
@@ -210,7 +236,8 @@ def run_native(mode):
     run = ARTIFACT / f'{mode}_{os.getpid()}'
     run.mkdir(exist_ok=True)
     environment = os.environ.copy()
-    environment.update(QT_QPA_PLATFORM='offscreen', PATH=str(qt / 'bin') + ';' + environment.get('PATH', ''))
+    environment.update(QT_QPA_PLATFORM='offscreen', QT_PLUGIN_PATH=str(qt/'plugins'),
+                       PATH=str(qt / 'bin') + ';' + environment.get('PATH', ''))
     result = subprocess.run([str(exe), mode, str(run)], env=environment, capture_output=True, creationflags=NO_WINDOW, timeout=50)
     (run / 'runtime.log').write_bytes(result.stdout + result.stderr)
     if not result.stdout:

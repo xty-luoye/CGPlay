@@ -2,10 +2,13 @@
 #include "common/jobs/JobSystem.h"
 #include "playback/api/Timecode.h"
 
+#include <QAbstractProxyModel>
 #include <QDragEnterEvent>
 #include <QDropEvent>
 #include <QEventLoop>
+#include <QImage>
 #include <QLineEdit>
+#include <QPushButton>
 #include <QListView>
 #include <QMenu>
 #include <QMimeData>
@@ -361,6 +364,154 @@ QJsonArray MainWindow::_runPlaybackInteractionSmokeChecks(const QString& mediaPa
         timeline->grab().save(timelineCapture) && bar->grab().save(controlsCapture),
         {{"timelineCapture", timelineCapture}, {"controlsCapture", controlsCapture}});
 
+    // The coverage manifest must name commands we actually dispatch. Exercise
+    // controls on the open movie before the EXR and playlist switch checks.
+    {
+        const auto chooseMenu = [&](const QString& command, const QString& buttonName, int index) {
+            auto* button = bar->findChild<QToolButton*>(buttonName);
+            auto* menu = button ? button->menu() : nullptr;
+            if (!menu || index < 0 || index >= menu->actions().size()) return false;
+            bool selected = false;
+            QTimer choose;
+            choose.setSingleShot(true);
+            connect(&choose, &QTimer::timeout, &choose, [&] {
+                auto* action = menu->actions().at(index);
+                selected = menu->isVisible() && action->isEnabled();
+                if (selected) action->trigger();
+                menu->close();
+            });
+            choose.start(30);
+            const bool dispatched = _executeCommandId(command);
+            if (choose.isActive()) settlePlaybackInteraction(60);
+            return dispatched && selected;
+        };
+        const double speed = playback->speedMultiplier();
+        add("Playback speed control", chooseMenu("playback.setSpeed", "PlaybackBarSpeed", 5) &&
+            std::abs(playback->speedMultiplier() - 1.5) < 0.001);
+        playback->setSpeed(playback->fps() * speed);
+        const int loop = playback->loopMode();
+        add("Playback loop control", _executeCommandId("playback.loop") && playback->loopMode() == (loop + 1) % 3);
+        playback->setLoop(loop);
+        auto* volume = bar->findChild<QWidget*>("PlaybackBarVolumePopup");
+        add("Playback volume control", _executeCommandId("audio.openVolume") && volume &&
+            volume->isVisible() && volume->findChild<QSlider*>());
+        if (volume) volume->hide();
+
+        // Preload a translated cue covering the clip. This check never needs
+        // a provider, an API key, or an external subtitle job.
+        auto& subtitles = _p->subtitleSession.state();
+        const auto previousCues = subtitles.generatedSubtitleCues;
+        const QString previousMode = bar->translationMode();
+        const bool previousBusy = subtitles.subtitleGenerationBusy;
+        subtitles.subtitleGenerationBusy = true;
+        GeneratedSubtitleCue cue;
+        cue.index = 1;
+        cue.endSeconds = playback->totalFrames() / qMax(1.0, playback->fps()) + 1.0;
+        cue.sourceText = QStringLiteral("Review the frame");
+        cue.translatedText = QStringLiteral("检查当前画面");
+        subtitles.generatedSubtitleCues = {cue};
+        const bool mode = chooseMenu("translation.mode", "PlaybackBarTranslationMode", 1) &&
+            bar->translationMode() == "high-quality" && _p->translationPlaybackMode == "high-quality" &&
+            chooseMenu("translation.mode", "PlaybackBarTranslationMode", 0) &&
+            bar->translationMode() == "quick-playback" && _p->translationPlaybackMode == "quick-playback";
+        add("Translation mode control", mode);
+        _setTranslationPlaybackMode("quick-playback");
+        auto* toggle = _p->translationToggleAction;
+        playbackInteractionKey(this, Qt::Key_T, Qt::ControlModifier | Qt::ShiftModifier);
+        const bool on = bar->translationVisible();
+        const bool checked = toggle && toggle->isChecked();
+        playbackInteractionKey(this, Qt::Key_T, Qt::ControlModifier | Qt::ShiftModifier);
+        const bool off = !bar->translationVisible() && toggle && !toggle->isChecked();
+        add("Translation toggle Ctrl+Shift+T", on && checked && off,
+            {{"barOn",on},{"menuOn",checked},{"bothOff",off}});
+        const bool enable = _executeCommandId("translation.toggle") && bar->translationVisible() &&
+            toggle && toggle->isChecked();
+        const bool disable = _executeCommandId("translation.toggle") && !bar->translationVisible() &&
+            toggle && !toggle->isChecked();
+        add("Translation toggle", enable && disable);
+        auto* button = bar->findChild<QToolButton*>("PlaybackBarTranslationToggle");
+        const auto stored = [&] { return _p->windowSettings &&
+            _p->windowSettings->value("ai/subtitles/translationVisible", false).toBool(); };
+        if (button) button->click();
+        const bool buttonOn = button && bar->translationVisible() && toggle && toggle->isChecked() && stored();
+        if (toggle) toggle->trigger();
+        const bool menuOff = toggle && !toggle->isChecked() && !bar->translationVisible() && !stored();
+        bar->setTranslationVisible(true);
+        const bool resynced = _executeCommandId("translation.toggle") && !bar->translationVisible() &&
+            toggle && !toggle->isChecked() && !stored();
+        add("Translation bar menu and shortcut remain synchronized", buttonOn && menuOff && resynced,
+            {{"buttonOn",buttonOn},{"menuOff",menuOff},{"resynced",resynced}});
+        if (bar->translationVisible()) _onPlaybackTranslationToggled(false);
+        subtitles.generatedSubtitleCues = previousCues;
+        subtitles.subtitleGenerationBusy = previousBusy;
+        _setTranslationPlaybackMode(previousMode);
+    }
+    {
+        auto* service = resolveAnnotationService(_p->annotationService, _annoMgr.get());
+        const auto notes = service ? service->annotations() : QVector<AnnotationItem>();
+        const auto selection = service ? service->selectedAnnotationId() : QString();
+        const bool created = service && _executeCommandId("annotation.create") && service->count() == notes.size() + 1;
+        add("Annotation create", created);
+        if (service) {
+            service->replaceAnnotations(notes);
+            service->selectAnnotation(selection);
+        }
+        QDir captures(QDir(evidence).filePath("captures"));
+        const auto images = [&] { return captures.entryList({"frame_*.png"}, QDir::Files, QDir::Time); };
+        const int before = images().size();
+        const bool captured = !evidence.isEmpty() && _executeCommandId("view.captureFrame");
+        const auto files = images();
+        const QString path = files.isEmpty() ? QString() : captures.filePath(files.first());
+        add("Frame capture", captured && files.size() == before + 1 && !QImage(path).isNull(), {{"path",path}});
+    }
+    {
+        const bool left = _p->leftVisible, right = _p->rightVisible;
+        const int active = _p->activeSidePanel;
+        const auto sizes = _p->horzSplitter->sizes();
+        _p->leftVisible = false;
+        _p->rightVisible = true;
+        add("Workspace save", _p->windowSettings && _executeCommandId("workspace.save") &&
+            !_p->windowSettings->value("layout/leftPanelVisible", true).toBool() &&
+            _p->windowSettings->value("layout/rightPanelVisible", false).toBool());
+        add("Workspace reset", _executeCommandId("workspace.reset") && _p->leftVisible &&
+            _p->rightVisible && _p->activeSidePanel == 2);
+        _p->leftVisible = left;
+        _p->rightVisible = right;
+        _p->activeSidePanel = active;
+        _applyAdaptiveSidePanelLayout(true);
+        _p->horzSplitter->setSizes(sizes);
+        _saveState();
+    }
+    {
+        const auto ocio = _p->ocioManager;
+        const bool enabled = ocio && ocio->isEnabled();
+        const bool changed = ocio && _executeCommandId("ocio.enable") && ocio->isEnabled() != enabled;
+        add("OCIO enable", changed && _executeCommandId("ocio.enable") && ocio->isEnabled() == enabled);
+        if (ocio && ocio->isEnabled() != enabled) ocio->setEnabled(enabled);
+        QList<bool> states;
+        auto connection = connect(viewer, &ViewerWidget::alphaChannelChanged, this,
+            [&](bool value) { states.append(value); });
+        const bool alpha = _executeCommandId("ocio.alpha") && _executeCommandId("ocio.alpha");
+        disconnect(connection);
+        add("OCIO alpha", alpha && states.size() == 2 && states.front() != states.back());
+        bool opened = false;
+        QTimer closeDialog;
+        closeDialog.setSingleShot(true);
+        connect(&closeDialog, &QTimer::timeout, &closeDialog, [&] {
+            for (auto* widget : QApplication::topLevelWidgets()) {
+                auto* dialog = qobject_cast<QDialog*>(widget);
+                if (!dialog || !dialog->isVisible() || !dialog->windowTitle().contains("OCIO")) continue;
+                opened = true;
+                dialog->reject();
+            }
+        });
+        closeDialog.start(60);
+        const bool dispatched = _executeCommandId("ocio.settings");
+        if (closeDialog.isActive()) settlePlaybackInteraction(100);
+        add("OCIO settings dialog", dispatched && opened);
+    }
+
+
     const QString sequenceInput = qEnvironmentVariable("CGPLAY_SMOKE_SEEK_SEQUENCE");
     const QString sequencePath = sequenceInput.isEmpty() ? QString() : QFileInfo(sequenceInput).absoluteFilePath();
     const double sequenceFps = qEnvironmentVariable("CGPLAY_SMOKE_SEEK_SEQUENCE_FPS", "23.976").toDouble();
@@ -464,9 +615,349 @@ QJsonArray MainWindow::_runPlaybackInteractionSmokeChecks(const QString& mediaPa
             _p->compareBar->compareMode() == 0 && model->shotCount() == beforeCount + 1,
             {{"comparisonWasPending", comparisonPending}, {"pendingComparePath", _p->pendingComparePath},
              {"hasCompare", playback->hasCompare()}, {"compareMode", _p->compareBar->compareMode()}});
+
+        auto* proxy = playlistView ? qobject_cast<QAbstractProxyModel*>(playlistView->model()) : nullptr;
+        const auto selectRow = [&](int row) {
+            const auto index = proxy ? proxy->mapFromSource(model->index(row)) : QModelIndex();
+            if (index.isValid())
+                playlistView->selectionModel()->setCurrentIndex(index, QItemSelectionModel::ClearAndSelect);
+            return index;
+        };
+        const auto activateRow = [&](int row) {
+            const auto index = selectRow(row);
+            return index.isValid() && QMetaObject::invokeMethod(
+                _p->playlist, "_onItemActivated", Q_ARG(QModelIndex, index));
+        };
+        const auto waitForOpen = [&]() {
+            QElapsedTimer timer;
+            timer.start();
+            while (timer.elapsed() < 10000 && (_p->mediaProbeJob || _p->autoPlayPending))
+                settlePlaybackInteraction(20);
+            return !_p->mediaProbeJob && !_p->autoPlayPending;
+        };
+        const int original = model->currentIndex();
+        model->addShot(model->shotAt(original));
+        const int duplicate = model->shotCount() - 1;
+        const bool activated = activateRow(duplicate);
+        const bool pendingKeptOriginal = model->currentIndex() == original;
+        const bool opened = waitForOpen();
+        add("Playlist opens the selected duplicate after successful probe",
+            activated && pendingKeptOriginal && opened && model->currentIndex() == duplicate &&
+                currentVideoMatches() && playback->isValid(),
+            {{"original", original}, {"requestedRow", duplicate}, {"actualRow", model->currentIndex()},
+             {"pendingKeptOriginal", pendingKeptOriginal}});
+        const int inactive = model->currentIndex() == duplicate ? original : duplicate;
+        const bool removed = selectRow(inactive).isValid() && QMetaObject::invokeMethod(_p->playlist, "_onRemove");
+        add("Removing another copy preserves active playback", removed && model->currentIndex() == original &&
+            playback->isValid() && currentVideoMatches() && model->shotCount() == beforeCount + 1);
+        if (!playback->isValid() || !currentVideoMatches()) dropVideo();
+
+        const auto generationBefore = _p->mediaGenerationId;
+        const QString missing = QDir(qEnvironmentVariable("CGPLAY_SMOKE_EVIDENCE_DIR"))
+            .absoluteFilePath(QStringLiteral("missing-playlist-item.mp4"));
+        openFile(missing);
+        const bool finishedMissing = waitForOpen();
+        add("Missing input retains the active media session", finishedMissing && !QFileInfo::exists(missing) &&
+            _p->mediaGenerationId == generationBefore && _p->currentPath == otherVideo &&
+            currentVideoMatches() && playback->isValid() && model->currentIndex() == original,
+            {{"sessionPath", _p->currentPath}, {"playerPath", playback->currentPath()}});
+
+        model->addPath(mediaPath, MediaProbe::probe(mediaPath));
+        const int pending = model->shotCount() - 1;
+        const bool began = activateRow(pending) && !_p->mediaProbeJob.isNull();
+        const bool canceled = QMetaObject::invokeMethod(_p->playlist, "_onRemove") && waitForOpen();
+        add("Deleting a pending playlist row prevents late open", began && canceled &&
+            model->shotCount() == beforeCount + 1 && playback->isValid() && currentVideoMatches() &&
+            model->currentIndex() == original && _p->currentPath == otherVideo);
+
+        auto sortedShot = model->shotAt(original);
+        sortedShot.name = QStringLiteral("! pending duplicate");
+        model->addShot(sortedShot);
+        const int beforeSort = model->shotCount() - 1;
+        const QPersistentModelIndex opening(model->index(beforeSort));
+        const bool sortingDuringOpen = activateRow(beforeSort) && !_p->mediaProbeJob.isNull();
+        model->sort(true);
+        const bool sorted = waitForOpen();
+        add("Sorting keeps the pending duplicate and its selection",
+            sortingDuringOpen && sorted && opening.isValid() && opening.row() != beforeSort &&
+            model->currentIndex() == opening.row() && _p->playlist->currentShotIndex() == opening.row() &&
+            playback->isValid() && currentVideoMatches(),
+            {{"rowBeforeSort", beforeSort}, {"rowAfterSort", opening.row()}, {"active", model->currentIndex()}});
     } else {
         add("Viewer drop second-video fixture", false, {{"path", otherVideo}});
     }
+
+    if (_p->reviewPanel && _p->annoToolbar && _p->horzSplitter) {
+        auto* panel = _p->reviewPanel.data();
+        auto* toolbar = _p->annoToolbar.data();
+        const auto previousSizes = _p->horzSplitter->sizes();
+        const auto previousWindow = size();
+        const auto previousTool = toolbar->currentTool();
+        const auto previousColor = toolbar->currentColor();
+        auto* tabs = panel->findChild<QTabWidget*>();
+        const int previousTab = tabs ? tabs->currentIndex() : 0;
+        const bool panelHidden = panel->isHidden();
+        const bool toolbarHidden = toolbar->isHidden();
+        // Give the central viewer its minimum width even at the widest test point.
+        resize(qMax(width(), 1840), qMax(height(), 860));
+        panel->show();
+        panel->setCurrentTab(0);
+        toolbar->show();
+        settlePlaybackInteraction(60);
+        auto* service = resolveAnnotationService(_p->annotationService, _annoMgr.get());
+        const auto selection = service ? service->selectedAnnotationId() : QString();
+        const auto visibleCards = [panel] {
+            QStringList ids;
+            for (auto* tc : panel->findChildren<QLabel*>("annotationTimecode")) {
+                if (tc->isVisibleTo(panel))
+                    ids.append(tc->parentWidget()->property("annId").toString());
+            }
+            ids.sort();
+            return ids;
+        };
+        const auto originalNotes = service ? service->annotations() : QVector<AnnotationItem>();
+        QStringList originalIds;
+        for (const auto& item : originalNotes) originalIds.append(item.id);
+        originalIds.sort();
+        const bool startedClean = service && visibleCards() == originalIds;
+        playback->pause();
+        playback->seekToFrame(qMin(5, playback->totalFrames() - 1));
+        settlePlaybackInteraction(80);
+        // Deliver the accepted dialog values through the actual panel signals.
+        // Calling the service directly would miss duplicate host/plugin connections.
+        const QString initial = QStringLiteral("核对高光和边缘");
+        const QString comment = QStringLiteral("检查边缘与高光  Scene_001_very_long_path_to_review.mov");
+        const bool sent = service && QMetaObject::invokeMethod(panel, "createNoteRequested",
+            Qt::DirectConnection, Q_ARG(QString, initial));
+        const auto id = service ? service->selectedAnnotationId() : QString();
+        const auto commentForId = [&]() -> QString {
+            if (service) {
+                for (const auto& item : service->annotations())
+                    if (item.id == id) return item.comment;
+            }
+            return {};
+        };
+        const int added = service ? service->count() - int(originalIds.size()) : 0;
+        const bool created = sent && added == 1 && !id.isEmpty() && !originalIds.contains(id) &&
+            commentForId() == initial;
+        const bool edited = !id.isEmpty() && !originalIds.contains(id) &&
+            QMetaObject::invokeMethod(panel, "annotationCommentEdited", Qt::DirectConnection,
+                Q_ARG(QString, id), Q_ARG(QString, comment)) && commentForId() == comment;
+        const bool undone = edited && service->undo() && commentForId() == initial;
+        const bool redone = edited && service->redo() && commentForId() == comment;
+        add("Review panel adds and edits exactly once", created && edited && undone && redone,
+            {{"added",added},{"created",created},{"edited",edited},{"undone",undone},{"redone",redone}});
+        QStringList expectedIds = originalIds;
+        expectedIds.append(id);
+        expectedIds.sort();
+        bool cardsFit = startedClean && edited;
+        bool fit = true;
+        QJsonArray measured;
+        for (int width : {160, 320, 144, 435, 294, 160}) {
+            auto sizes = _p->horzSplitter->sizes();
+            const int right = _p->horzSplitter->indexOf(panel);
+            const int center = _p->horzSplitter->indexOf(_p->centerSplitter);
+            if (right < 0 || center < 0) { fit = false; break; }
+            sizes[center] += sizes[right] - width;
+            sizes[right] = width;
+            _p->horzSplitter->setSizes(sizes);
+            settlePlaybackInteraction(60);
+            QList<QRect> rects;
+            bool reachable = true;
+            int activated = 0;
+            for (auto* button : toolbar->findChildren<QPushButton*>()) {
+                const QRect rect(button->mapTo(toolbar, QPoint()), button->size());
+                for (const auto& other : rects) reachable &= !rect.intersects(other);
+                rects.append(rect);
+                reachable &= button->isVisibleTo(panel) && toolbar->rect().contains(rect) &&
+                    panel->childAt(button->mapTo(panel, button->rect().center())) == button;
+                const auto tool = button->property("cgplay.annotationTool");
+                const auto color = button->property("cgplay.annotationSwatch");
+                if (tool.isValid()) {
+                    button->click();
+                    activated += button->isChecked() && int(toolbar->currentTool()) == tool.toInt();
+                } else if (color.isValid()) {
+                    button->click();
+                    activated += toolbar->currentColor() == color.value<QColor>();
+                }
+            }
+            // Inherited padding can hide the glyph while the button still accepts clicks.
+            int visiblePlusSigns = 0;
+            for (auto* button : panel->findChildren<QPushButton*>()) {
+                if (button->text() != QStringLiteral("+") || !button->isVisibleTo(panel)) continue;
+                reachable &= panel->childAt(button->mapTo(panel, button->rect().center())) == button;
+                const auto image = button->grab().toImage();
+                int light = 0, dark = 255;
+                for (int y = image.height() / 4; y < 3 * image.height() / 4; ++y) {
+                    for (int x = image.width() / 4; x < 3 * image.width() / 4; ++x) {
+                        const int value = qGray(image.pixel(x, y));
+                        light = qMax(light, value);
+                        dark = qMin(dark, value);
+                    }
+                }
+                visiblePlusSigns += light - dark >= 40;
+            }
+            bool cardFit = false;
+            for (auto* tc : panel->findChildren<QLabel*>("annotationTimecode")) {
+                auto* card = tc->parentWidget();
+                if (!tc->isVisibleTo(panel) || card->property("annId").toString() != id) continue;
+                auto* edit = card->findChild<QPushButton*>();
+                bool noteFits = false;
+                for (auto* label : card->findChildren<QLabel*>()) {
+                    if (label->text() == comment)
+                        noteFits = label->height() >= label->heightForWidth(label->width());
+                }
+                cardFit = noteFits && edit && tc->width() >= tc->fontMetrics().horizontalAdvance(tc->text()) &&
+                    card->rect().contains(tc->geometry()) && card->rect().contains(edit->geometry()) &&
+                    !tc->geometry().intersects(edit->geometry()) &&
+                    panel->childAt(edit->mapTo(panel, edit->rect().center())) == edit;
+            }
+            const auto ids = visibleCards();
+            cardsFit &= cardFit && ids == expectedIds;
+            const auto capture = QDir(evidence).filePath(QStringLiteral("review_%1.png").arg(width));
+            const bool saved = !evidence.isEmpty() && panel->grab().save(capture);
+            fit &= saved && reachable && visiblePlusSigns == 2 && activated == 14 &&
+                rects.size() == 15 && std::abs(panel->width() - width) <= 1;
+            measured.append(QJsonObject{{"requested",width},{"actual",panel->width()},
+                {"activated",activated},{"visiblePlusSigns",visiblePlusSigns},{"capture",capture},{"saved",saved},
+                {"cardFit",cardFit},{"visibleCards",int(ids.size())},
+                {"buttons",int(rects.size())},{"reachable",reachable},{"height",toolbar->height()}});
+        }
+        int noteFrame = -1;
+        if (service) {
+            for (const auto& item : service->annotations())
+                if (item.id == id) noteFrame = item.frame;
+            service->selectAnnotation({});
+        }
+        playback->seekToFrame(0);
+        settlePlaybackInteraction(60);
+        const int beforeClick = sourceFrame();
+        for (auto* tc : panel->findChildren<QLabel*>("annotationTimecode")) {
+            auto* card = tc->parentWidget();
+            if (!tc->isVisibleTo(panel) || card->property("annId").toString() != id) continue;
+            const QPoint local = tc->rect().center();
+            const QPoint global = tc->mapToGlobal(local);
+            QMouseEvent press(QEvent::MouseButtonPress, local, global, Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+            QMouseEvent release(QEvent::MouseButtonRelease, local, global, Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+            QApplication::sendEvent(tc, &press);
+            QApplication::sendEvent(tc, &release);
+            break;
+        }
+        settlePlaybackInteraction(60);
+        add("Review card click selects and seeks to the annotated frame",
+            service && service->selectedAnnotationId() == id && beforeClick != noteFrame &&
+                noteFrame >= 0 && sourceFrame() == noteFrame,
+            {{"before",beforeClick},{"target",noteFrame},{"actual",sourceFrame()}});
+        auto* remove = panel->findChild<QPushButton*>("annotationDeleteSelected");
+        if (remove && edited && service->selectedAnnotationId() == id) remove->click();
+        const bool removed = edited && remove && commentForId().isEmpty() &&
+            service->selectedAnnotationId().isEmpty();
+        if (service) service->selectAnnotation(selection);
+        // Inspect before yielding to Qt. A deferred delete must not leave
+        // the previous card in the active hit map or the captured image.
+        const bool clean = removed && service->count() == originalIds.size() && visibleCards() == originalIds;
+        const auto cleared = QDir(evidence).filePath(QStringLiteral("review_cleared.png"));
+        const bool captured = !evidence.isEmpty() && panel->grab().save(cleared);
+        add("Review cards update immediately after edit and delete", cardsFit && clean && captured,
+            {{"startedClean",startedClean},{"edited",edited},{"cardsFit",cardsFit},
+             {"removed",removed},{"clean",clean},{"capture",cleared},{"widths",measured}});
+        if (service && !clean) {
+            service->replaceAnnotations(originalNotes);
+            service->selectAnnotation(selection);
+        }
+        toolbar->setColor(previousColor);
+        toolbar->setTool(previousTool);
+        panel->setCurrentTab(previousTab);
+        toolbar->setVisible(!toolbarHidden);
+        panel->setVisible(!panelHidden);
+        resize(previousWindow);
+        _p->horzSplitter->setSizes(previousSizes);
+        settlePlaybackInteraction(50);
+        add("Review toolbar controls stay reachable across splitter widths", fit, {{"widths",measured}});
+    } else {
+        add("Review card click selects and seeks to the annotated frame", false);
+        add("Review panel adds and edits exactly once", false);
+        add("Review cards update immediately after edit and delete", false);
+        add("Review toolbar controls stay reachable across splitter widths", false);
+    }
+
+#if CGPLAY_HAS_TLRENDER
+    // Injectable long-GOP 8K30, 300-frame HEVC fixture. The media clock
+    // alone advanced normally even when the previously decoded image froze.
+    const auto heavyInput = qEnvironmentVariable("CGPLAY_SMOKE_HEVC_SEEK_VIDEO");
+    if (!heavyInput.isEmpty()) {
+        const auto heavyPath = QFileInfo(heavyInput).absoluteFilePath();
+        openFile(heavyPath);
+        QElapsedTimer timer;
+        timer.start();
+        while (timer.elapsed() < 20000 && (_p->mediaProbeJob || _p->autoPlayPending))
+            settlePlaybackInteraction(20);
+        auto native = playback->player();
+        auto* display = _p->viewer ? _p->viewer->viewport() : nullptr;
+        const bool loaded = native && display && playback->isValid() && _pausedSeekCache &&
+            QFileInfo(playback->currentPath()).absoluteFilePath() == heavyPath &&
+            playback->totalFrames() >= 270 && std::abs(playback->fps() - 30.) < .1;
+        add("Large HEVC seek fixture opens", loaded);
+        if (loaded) {
+            const auto* controller = dynamic_cast<PlaybackController*>(playback);
+            auto* application = qobject_cast<Application*>(qApp);
+            const auto hw = application ? application->hwDecodeManager() : nullptr;
+            const bool requested = controller && controller->hardwareDecodeRequested();
+            add("HEVC decoder policy follows the selected preference", controller && hw &&
+                requested == hw->shouldTryHardware("hevc", "yuv420p10le", 7680, 4320),
+                {{"requested", requested}, {"preference", hw ? hw->requestedAccelName() : QString()}});
+            playback->setSpeed(playback->fps());
+            playback->pause();
+            const auto saved = native->getCacheOptions();
+            const auto displayed = [&] {
+                return display->benchmarkDiagnostics()["last_drawn_source_seconds"].toDouble(-1.);
+            };
+            timer.restart();
+            playback->seekToFrame(120);
+            const auto paused = native->getCacheOptions();
+            while (timer.elapsed() < 16000 && std::abs(displayed() * playback->fps() - 120.) >= .5)
+                settlePlaybackInteraction(15);
+            const bool exact = std::abs(displayed() * playback->fps() - 120.) < .5;
+            add("Uncached paused HEVC seek prioritizes the target",
+                exact && paused.readBehind == 0.F && paused.videoGB < saved.videoGB,
+                {{"targetFrame", 120}, {"seekMs", double(timer.elapsed())}, {"targetDrawn", exact}});
+            settlePlaybackInteraction(1500);
+            const double initial = display->benchmarkDiagnostics()["drawn_source_frame_changes"].toDouble();
+            playback->forward();
+            double maxLag = 0.;
+            timer.restart();
+            while (timer.elapsed() < 3600) {
+                settlePlaybackInteraction(80);
+                maxLag = std::max(maxLag, std::abs(displayed() - native->getCurrentTime().to_seconds()));
+            }
+            const double changes = display->benchmarkDiagnostics()["drawn_source_frame_changes"].toDouble() - initial;
+            add("HEVC output follows playback after holding a distant frame",
+                changes >= 54 && maxLag < .5 && native->getCacheOptions() == saved,
+                {{"sourceFrameChanges", changes}, {"maxClockGapSeconds", maxLag},
+                 {"cacheRestored", native->getCacheOptions() == saved}});
+            playback->pause();
+            playback->seekToFrame(10);
+            const bool pending = native->getCacheOptions().readBehind == 0.F;
+            auto chosen = saved;
+            chosen.readBehind = 4.F / float(playback->fps());
+            native->setCacheOptions(chosen);
+            playback->forward();
+            settlePlaybackInteraction(120);
+            add("A manual cache change during a paused seek takes precedence",
+                pending && native->getCacheOptions() == chosen);
+            playback->pause();
+            native->setCacheOptions(saved);
+            native.reset();
+            openFile(heavyPath == mediaPath ? otherVideo : mediaPath);
+            timer.restart();
+            while (timer.elapsed() < 20000 && (_p->mediaProbeJob || _p->autoPlayPending))
+                settlePlaybackInteraction(20);
+            add("Media switch releases paused HEVC seek observers",
+                !_pausedSeekCache && playback->isValid() && playback->currentPath() != heavyPath &&
+                controller && !controller->hardwareDecodeRequested());
+        }
+    }
+#endif
 
     playback->pause();
     playback->setVolume(savedVolume);

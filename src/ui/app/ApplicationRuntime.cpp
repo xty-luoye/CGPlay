@@ -33,6 +33,7 @@
 #include "hwdecode/HardwareDecodeManager.h"
 #include "media/ThumbnailDiskCache.h"
 #include "media/MediaProbe.h"
+#include "common/jobs/JobSystem.h"
 #include "media/MediaService.h"
 #include "ocio/OcioManager.h"
 #include "playback/PlaybackController.h"
@@ -50,6 +51,18 @@
 #include "viewer/api/IViewerCoordinateMapper.h"
 
 #include <QAction>
+#include <QFontMetrics>
+#include <QOpenGLContext>
+#include <QtConcurrentRun>
+#if CGPLAY_HAS_TLRENDER && CGPLAY_HAS_FTK
+#include <tlRender/UI/Viewport.h>
+#endif
+#if defined(Q_OS_WIN) && defined(TL_UI_HAS_INITIAL_SOURCE_FRAME) && defined(TLRENDER_FFMPEG_PLUGIN)
+#include <tlRender/IO/FFmpeg.h>
+#include <QFutureWatcher>
+#include "playback/api/PlaybackServiceSignals.h"
+#endif
+#include <optional>
 #include <QAbstractButton>
 #include <QComboBox>
 #include <QDateTime>
@@ -95,6 +108,10 @@
 
 #ifdef Q_OS_WIN
 #include <qt_windows.h>
+#include "ExplorerVideoStandby_win.h"
+#include <shellapi.h>
+#include <dwmapi.h>
+#pragma comment(lib, "dwmapi.lib")
 #endif
 
 #include <cstdlib>
@@ -147,6 +164,21 @@ void logRuntimeEventPublished(const QString& eventName, const QString& viewId, c
 
 } // namespace
 
+#ifdef Q_OS_WIN
+bool forwardExplorerVideo()
+{
+    explorer_video::Slot slot(false);
+    if (!slot.data) return false;
+    int count = 0;
+    auto args = CommandLineToArgvW(GetCommandLineW(), &count);
+    if (!args) return false;
+    const QString path = count == 2 ? QString::fromWCharArray(args[1]) : QString();
+    LocalFree(args);
+    return QFileInfo(path).isAbsolute() && MediaProbe::isVideoPath(path) && QFileInfo(path).isFile()
+        && explorer_video::forward(slot, path);
+}
+#endif
+
 Application::Application(int& argc, char** argv)
     : QApplication(argc, argv)
 {
@@ -162,10 +194,41 @@ Application::Application(int& argc, char** argv)
         previousStartupPhaseMs = elapsedMs;
     };
     setApplicationName("CGPlay");
-    setApplicationVersion("1.0.8.02");
+    setApplicationVersion("1.0.8.03");
     setOrganizationName("CGPlay");
     _initStyle();
     _parseArgs();
+    QString startupFile;
+    if (!_hasAutomationTask()) {
+        const QStringList args = arguments();
+        for (int i = 1; i < args.size(); ++i) {
+            if (QFileInfo(args[i]).isFile()) {
+                startupFile = args[i];
+                break;
+            }
+        }
+    }
+#ifdef Q_OS_WIN
+    const bool standby = arguments().size() == 2 && arguments().at(1) == QStringLiteral("--prepare-next-window");
+    if (standby) {
+        startupFile = explorer_video::awaitOpen();
+        if (!QFileInfo(startupFile).isFile() || !MediaProbe::isVideoPath(startupFile)) {
+            setProperty("cgplay.startupHandled", true);
+            return;
+        }
+    }
+    const bool preparesNext = standby || (!isAutomationMode() && arguments().size() <= 2
+        && (arguments().size() == 1 || !startupFile.isEmpty()));
+    const bool firstWindow = preparesNext && explorer_video::claimPlayerWindow();
+    // The first promoted window can replenish the slot during initialization.
+    // With another player already decoding, give this window's first frame priority.
+    if (standby && firstWindow) explorer_video::prepareNext();
+    setProperty("cgplay.prepareNext", preparesNext && !(standby && firstWindow));
+    setProperty("cgplay.explorerVideo", (standby || arguments().size() == 2) && !isAutomationMode()
+        && !startupFile.isEmpty() && MediaProbe::isVideoPath(startupFile));
+#endif
+    const bool opensVideo = !startupFile.isEmpty() && MediaProbe::isVideoPath(startupFile);
+
     if (_subtitleGenerationSmokeMode || _subtitleRefinedFallbackSmokeMode) {
         const QString reportPath = _subtitleGenerationSmokeMode
             ? _subtitleGenerationSmokeOutput : _subtitleRefinedFallbackSmokeOutput;
@@ -192,6 +255,68 @@ Application::Application(int& argc, char** argv)
         setApplicationName(settingsApplication);
     }
     _initComponentManager();
+#ifdef Q_OS_WIN
+    QFuture<std::vector<GpuInfo>> adapterInventory;
+    QFuture<void> fontWarmup;
+    QFuture<void> pixelFormatWarmup;
+    if (opensVideo) {
+        if (!standby && !QCoreApplication::testAttribute(Qt::AA_UseSoftwareOpenGL)
+            && qEnvironmentVariableIsEmpty("QT_OPENGL") && !GetSystemMetrics(SM_REMOTESESSION)) {
+            // The first GDI pixel format query can initialize display-driver state.
+            // Query only; Qt selects and applies the actual viewport format later.
+            pixelFormatWarmup = QtConcurrent::run([] {
+                if (HDC dc = GetDC(nullptr)) {
+                    PIXELFORMATDESCRIPTOR format{};
+                    format.nSize = sizeof(format);
+                    format.nVersion = 1;
+                    format.dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER;
+                    format.iPixelType = PFD_TYPE_RGBA;
+                    format.cColorBits = 24;
+                    ChoosePixelFormat(dc, &format);
+                    ReleaseDC(nullptr, dc);
+                }
+            });
+        }
+        adapterInventory = QtConcurrent::run(&HardwareDecodeManager::enumerateAdapters);
+        // DirectWrite builds the font fallback cache on the first mixed-script label.
+        // Let that run alongside Qt's first WGL driver initialization on the GUI thread.
+        const QFont uiFont(QStringList{QStringLiteral("Segoe UI"), QStringLiteral("Microsoft YaHei UI")}, 10);
+        fontWarmup = QtConcurrent::run([uiFont] {
+            QFontMetrics(uiFont).horizontalAdvance(QStringLiteral("CGPlay 播放列表"));
+        });
+    }
+#endif
+    std::optional<MainWindow::MediaOpenProbe> startupProbe;
+    if (opensVideo) startupProbe = MainWindow::_startMediaProbe(this, startupFile, 0.0);
+#if defined(Q_OS_WIN) && defined(TL_UI_HAS_INITIAL_SOURCE_FRAME) && defined(TLRENDER_FFMPEG_PLUGIN)
+    std::optional<QFuture<tl::VideoData>> initialPicture;
+    const QFileInfo sourceIdentity(startupFile);
+    qint64 sourceSize = 0;
+    QDateTime sourceModified;
+    if (startupProbe && (property("cgplay.explorerVideo").toBool() || _backgroundAutomationMode) &&
+        sourceIdentity.suffix().compare(QStringLiteral("mp4"), Qt::CaseInsensitive) == 0 &&
+        !sourceIdentity.absoluteFilePath().startsWith(QStringLiteral("//"))) {
+        sourceSize = sourceIdentity.size();
+        sourceModified = sourceIdentity.lastModified();
+        initialPicture = startupProbe->job->future().then(QtFuture::Launch::Async,
+            [info = startupProbe->info, path = sourceIdentity.absoluteFilePath()](const JobOutcome& result) {
+                if (!result.succeeded() || !info->error.isEmpty() ||
+                    (info->width < 3840 && info->height < 2160) ||
+                    (info->codecName != QStringLiteral("hevc") && info->codecName != QStringLiteral("h264")))
+                    return tl::VideoData{};
+                try {
+                    const tl::IOOptions options{{"FFmpeg/ThreadCount", "4"}};
+                    auto reader = tl::ffmpeg::VideoRead::create(ftk::Path(path.toStdString()), options, {});
+                    const auto media = reader->getInfo().get();
+                    if (media.videoTime && !media.video.empty())
+                        return reader->readVideo(media.videoTime->start_time(), options).get();
+                } catch (const std::exception&) {
+                    // Normal playback owns format fallback and error reporting.
+                }
+                return tl::VideoData{};
+            });
+    }
+#endif
     recordStartupPhase("bootstrap");
     if (_benchmarkMode) {
         setProperty("cgplay.benchmarkMode", true);
@@ -268,7 +393,14 @@ Application::Application(int& argc, char** argv)
     ThumbnailDiskCache::initialize(*_userSettings);
     refreshAppearanceSettings();
     _hwDecodeMgr = std::make_shared<HardwareDecodeManager>();
-    _hwDecodeMgr->probe();
+#ifdef Q_OS_WIN
+    if (opensVideo) {
+        _hwDecodeMgr->applyAdapterInventory(adapterInventory.result());
+    } else
+#endif
+    {
+        _hwDecodeMgr->probe();
+    }
     auto* eventBus = new EventBus(this);
     _pluginManager = std::make_unique<PluginManager>(this);
     ServiceLocator::registerService<AnnotationManager>(_annoMgr);
@@ -338,175 +470,136 @@ Application::Application(int& argc, char** argv)
     }
     _pluginManager->initializePlugins();
     recordStartupPhase("plugins");
+    const auto prepareTimeline = [&](IPlaybackService* service) {
+        if (!startupProbe) return false;
+        const auto metadata = startupProbe->job->readyOutcome();
+        if (!metadata || !metadata->succeeded() || !startupProbe->info->error.isEmpty()) return false;
+        auto* playback = dynamic_cast<PlaybackController*>(service);
+        if (!playback) return false;
+        const auto& info = *startupProbe->info;
+        const bool tryHardware = _hwDecodeMgr && _hwDecodeMgr->shouldTryHardware(
+            info.codecName, info.pixelFormat, info.width, info.height);
+        playback->prepareStartupVideo(startupFile, info.codecName, info.width, info.height, tryHardware);
+        return true;
+    };
+    bool timelinePrepared = false;
+    if (opensVideo) {
+        auto playback = ServiceLocator::getSharedService<IPlaybackService>();
+        if (!playback) {
+            playback = std::make_shared<PlaybackController>(_cacheMgr, _ocioMgr);
+            ServiceLocator::registerService<IPlaybackService>(playback);
+        }
+        timelinePrepared = prepareTimeline(playback.get());
+        recordStartupPhase("playbackBackend");
+#ifdef Q_OS_WIN
+        QOpenGLContext::openGLModuleType();
+        recordStartupPhase("graphicsDriver");
+        // On a first open the media probe can finish while Qt loads the graphics driver.
+        // Start its timeline now so the decoder can initialize during widget construction.
+        if (!timelinePrepared) timelinePrepared = prepareTimeline(playback.get());
+        if (auto* controller = dynamic_cast<PlaybackController*>(playback.get()))
+            controller->primeStartupPlayer();
+#endif
+    }
     _mainWindow = std::make_unique<MainWindow>();
     recordStartupPhase("mainWindow");
+    if (!timelinePrepared) prepareTimeline(_mainWindow->playbackController());
     refreshAppearanceSettings();
     recordStartupPhase("appearance");
-    QCoreApplication::instance()->setProperty(
-        "cgplay.codex.playbackService",
-        QVariant::fromValue<qulonglong>(reinterpret_cast<qulonglong>(_mainWindow->playbackController())));
-
-    // Keep the dock available on demand; normal startup and UI captures leave
-    // both AI workspaces closed and avoid constructing the Codex UI.
-    const bool suppressCodexWorkspace = property("cgplay.benchmarkMode").toBool() ||
-        _dumpRuntimeMode || _componentCheckMode || _qwenAsrProviderSmokeMode;
-    if (!suppressCodexWorkspace) {
-        if (auto* codexPlugin = _pluginManager->pluginObject(QStringLiteral("codex"))) {
-        QWidget* codexWorkspace = nullptr;
-        const bool eagerCodexWorkspace = _codexWorkbenchSmokeMode;
-        const bool workspaceResolved = !eagerCodexWorkspace || QMetaObject::invokeMethod(
-            codexPlugin,
-            "workspaceWidget",
-            Qt::DirectConnection,
-            Q_RETURN_ARG(QWidget*, codexWorkspace));
-        if (eagerCodexWorkspace && (!workspaceResolved || !codexWorkspace)) {
-            qWarning() << "[Codex] Dynamic plugin did not provide a workspace widget";
-        }
-        if (!eagerCodexWorkspace || codexWorkspace) {
-            auto* codexDock = new QDockWidget(QStringLiteral("Codex 工作台"), _mainWindow.get());
-            codexDock->setObjectName(QStringLiteral("CodexAgentWorkspaceDock"));
-            codexDock->setAllowedAreas(Qt::RightDockWidgetArea);
-            codexDock->setFeatures(QDockWidget::DockWidgetClosable);
-            // Keep the released default layout: the Codex workbench has the
-            // same 460px right rail as the reference workspace. A narrower
-            // override changes the player geometry and hides composer controls.
-            codexDock->setMinimumWidth(460);
-            codexDock->setMaximumWidth(520);
-            codexDock->setBaseSize(460, 0);
-            codexDock->setStyleSheet(
-                "QDockWidget{background:#171B20;color:#D8DEE7;border-left:1px solid rgba(255,255,255,0.04);}"
-                "QDockWidget::title{background:#111418;padding:10px 12px;color:#D8DEE7;font-weight:600;"
-                "border-bottom:1px solid rgba(255,255,255,0.05);}");
-            auto* codexDockTitleBar = new QWidget(codexDock);
-            codexDockTitleBar->setFixedHeight(0);
-            codexDock->setTitleBarWidget(codexDockTitleBar);
-            if (codexWorkspace) {
-                codexDock->setWidget(codexWorkspace);
-                QObject::connect(codexWorkspace, SIGNAL(closeRequested()), codexDock, SLOT(hide()));
-            } else {
-                auto* placeholder = new QWidget(codexDock);
-                auto* placeholderLayout = new QVBoxLayout(placeholder);
-                placeholderLayout->setContentsMargins(24, 24, 24, 24);
-                placeholderLayout->addStretch();
-                auto* placeholderLabel = new QLabel(QStringLiteral("Codex 工作台按需加载"), placeholder);
-                placeholderLabel->setAlignment(Qt::AlignCenter);
-                auto* loadButton = new QPushButton(QStringLiteral("打开 Codex"), placeholder);
-                loadButton->setObjectName(QStringLiteral("CodexLazyLoadButton"));
-                loadButton->setMinimumHeight(36);
-                placeholderLayout->addWidget(placeholderLabel);
-                placeholderLayout->addWidget(loadButton);
-                placeholderLayout->addStretch();
-                codexDock->setWidget(placeholder);
-                 connect(loadButton, &QPushButton::clicked, codexDock,
-                     [codexPlugin, codexDock, placeholder, placeholderLabel, loadButton] {
-                        loadButton->setEnabled(false);
-                        placeholderLabel->setText(QStringLiteral("正在加载 Codex..."));
-                        QTimer::singleShot(0, codexDock,
-                            [codexPlugin, codexDock, placeholder, placeholderLabel, loadButton] {
-                                if (!codexDock->isVisible()) {
-                                    placeholderLabel->setText(QStringLiteral("Codex 工作台按需加载"));
-                                    loadButton->setEnabled(true);
-                                    return;
-                                }
-                                QWidget* workspace = nullptr;
-                                const bool resolved = QMetaObject::invokeMethod(
-                                    codexPlugin,
-                                    "workspaceWidget",
-                                    Qt::DirectConnection,
-                                    Q_RETURN_ARG(QWidget*, workspace));
-                                if (!resolved || !workspace) {
-                                    placeholderLabel->setText(QStringLiteral("Codex 加载失败"));
-                                    loadButton->setEnabled(true);
-                                    return;
-                                }
-                                codexDock->setWidget(workspace);
-                                QObject::connect(workspace, SIGNAL(closeRequested()), codexDock, SLOT(hide()));
-                                 placeholder->deleteLater();
-                             });
-                     });
-                // Opening the dock is the user's request to load the workbench.
-                // A quick open/close must cancel the queued construction.
-                connect(codexDock, &QDockWidget::visibilityChanged, loadButton,
-                    [codexDock, loadButton](bool visible) {
-                    if (!visible) return;
-                    QTimer::singleShot(0, loadButton, [codexDock, loadButton] {
-                        if (codexDock->isVisible() && loadButton->isEnabled()) loadButton->click();
-                    });
-                });
-             }
-
-            auto* aiDock = _mainWindow->findChild<QDockWidget*>(QStringLiteral("AIAgentWorkspaceDock"));
-            if (aiDock) {
-                aiDock->hide();
-                if (_windowSettings) {
-                    _windowSettings->setValue(QStringLiteral("ai/workspaceVisible"), false);
-                }
-            }
-            _mainWindow->addDockWidget(Qt::RightDockWidgetArea, codexDock);
-            if (aiDock) {
-                _mainWindow->tabifyDockWidget(aiDock, codexDock);
-                connect(aiDock, &QDockWidget::visibilityChanged, _mainWindow.get(),
-                    [mainWindow = _mainWindow.get(), aiDock, codexDock](bool visible) {
-                        if (!visible) return;
-                        mainWindow->tabifyDockWidget(codexDock, aiDock);
-                        aiDock->raise();
-                    });
-            }
-            _mainWindow->resizeDocks({codexDock}, {460}, Qt::Horizontal);
-
-            // Only the explicit workbench smoke opens this dock at startup.
-            codexDock->setVisible(_codexWorkbenchSmokeMode);
-            if (_codexWorkbenchSmokeMode) codexDock->raise();
-            if (_windowSettings) {
-                _windowSettings->setValue(QStringLiteral("codex/workspaceVisible"), _codexWorkbenchSmokeMode);
-            }
-            connect(codexDock, &QDockWidget::visibilityChanged, this, [this](bool visible) {
-                if (_windowSettings && !QCoreApplication::closingDown()) {
-                    _windowSettings->setValue(QStringLiteral("codex/workspaceVisible"), visible);
-                }
-            });
-
-            QAction* codexWorkspaceAction = codexDock->toggleViewAction();
-            codexWorkspaceAction->setObjectName(QStringLiteral("CodexWorkspaceViewAction"));
-            codexWorkspaceAction->setText(QStringLiteral("Codex 工作台"));
-
-            const auto findTopLevelMenu = [this](const QString& title) -> QMenu* {
-                if (!_mainWindow || !_mainWindow->menuBar()) {
-                    return nullptr;
-                }
-                for (QAction* menuAction : _mainWindow->menuBar()->actions()) {
-                    QMenu* menu = menuAction ? menuAction->menu() : nullptr;
-                    if (menu && menu->title() == title) {
-                        return menu;
-                    }
-                }
-                return nullptr;
-            };
-            const auto addDockToggleAction = [codexWorkspaceAction](QMenu* menu) {
-                if (!menu || menu->actions().contains(codexWorkspaceAction)) {
-                    return;
-                }
-                if (!menu->actions().isEmpty() && !menu->actions().constLast()->isSeparator()) {
-                    menu->addSeparator();
-                }
-                menu->addAction(codexWorkspaceAction);
-            };
-            addDockToggleAction(findTopLevelMenu(QStringLiteral("视图")));
-            addDockToggleAction(findTopLevelMenu(QStringLiteral("窗口")));
-            connect(codexWorkspaceAction, &QAction::triggered, codexDock, [codexDock](bool checked) {
-                if (!checked) {
-                    return;
-                }
-                codexDock->raise();
-            });
-        }
-        }
-    }
-
-    recordStartupPhase("workspaces");
     _activateMainView();
     _refreshAnnotationCapabilityRuntime();
     recordStartupPhase("activateView");
+#ifdef Q_OS_WIN
+    // Join after building the UI, when it has already used the warm font cache.
+    if (opensVideo) {
+        fontWarmup.waitForFinished();
+        pixelFormatWarmup.waitForFinished();
+    }
+#endif
+#if defined(Q_OS_WIN) && defined(TL_UI_HAS_INITIAL_SOURCE_FRAME) && defined(TLRENDER_FFMPEG_PLUGIN)
+    if (auto* playback = dynamic_cast<PlaybackController*>(_mainWindow->playbackController()); initialPicture && playback) {
+        auto* viewport = _mainWindow->viewerWidget()->viewport();
+#ifdef TL_UI_HAS_OPENING_SOURCE_FRAME
+        const auto result = startupProbe->job->readyOutcome();
+        const auto& info = *startupProbe->info;
+        // The worker writes metadata before publishing its outcome. Only inspect
+        // it after that point, and only hold a pending open for supported media.
+        const bool eligible = result && result->succeeded() && info.error.isEmpty() &&
+            (info.width >= 3840 || info.height >= 2160) &&
+            (info.codecName == QStringLiteral("h264") || info.codecName == QStringLiteral("hevc"));
+        if (eligible) {
+            auto* opening = new QFutureWatcher<tl::VideoData>(viewport);
+            const auto present = [viewport, startupFile, sourceSize, sourceModified, picture = *initialPicture] {
+                const QFileInfo current(startupFile);
+                return !picture.isCanceled() && current.isFile() && current.size() == sourceSize &&
+                    current.lastModified() == sourceModified &&
+                    viewport->presentOpeningSourceFrame(startupFile, picture.result());
+            };
+            const auto retire = [opening] {
+                opening->blockSignals(true);
+                opening->deleteLater();
+            };
+            const auto clear = [retire, viewport] {
+                retire();
+                viewport->clearOpeningSourceFrame();
+            };
+            connect(_mainWindow.get(), &MainWindow::mediaOpenRequested, opening,
+                [clear, startupFile, first = true](const QString& next) mutable {
+                    if (!first || next != startupFile) clear();
+                    first = false;
+                });
+            connect(playback->signalProxy(), &PlaybackServiceSignals::fileOpened, opening,
+                [clear, startupFile, sourceSize, sourceModified](const QString& path) {
+                    const QFileInfo current(path);
+                    if (path != startupFile || current.size() != sourceSize || current.lastModified() != sourceModified)
+                        clear();
+                });
+            connect(_mainWindow.get(), &MainWindow::mediaOpenFailed, opening, clear);
+            connect(playback->signalProxy(), &PlaybackServiceSignals::fileOpenFailed, opening, clear);
+            connect(playback->signalProxy(), &PlaybackServiceSignals::fileClosed, opening, clear);
+            connect(playback->signalProxy(), &PlaybackServiceSignals::playerReady, opening, retire);
+            if (initialPicture->isFinished()) {
+                setProperty("cgplay.awaitOpeningPicture", present());
+            } else {
+                setProperty("cgplay.awaitOpeningPicture", true);
+                connect(opening, &QFutureWatcher<tl::VideoData>::finished, opening, present);
+                opening->setFuture(*initialPicture);
+            }
+        }
+#endif
+        connect(playback->signalProxy(), &PlaybackServiceSignals::playerReady, viewport,
+            [viewport, playback = QPointer<PlaybackController>(playback), startupFile, sourceSize,
+             sourceModified, picture = *initialPicture]
+            (const std::shared_ptr<tl::Player>& player) {
+                const auto present = [viewport, playback, startupFile, sourceSize, sourceModified, picture,
+                                      expected = std::weak_ptr<tl::Player>(player)] {
+                    const auto bound = expected.lock();
+                    const QFileInfo current(startupFile);
+                    if (bound && playback && playback->player() == bound && playback->currentPath() == startupFile &&
+                        current.size() == sourceSize && current.lastModified() == sourceModified)
+                        viewport->presentInitialSourceFrame(picture.result());
+                };
+                if (picture.isFinished()) {
+                    present();
+                } else {
+                    auto* watcher = new QFutureWatcher<tl::VideoData>(viewport);
+                    connect(watcher, &QFutureWatcher<tl::VideoData>::finished, watcher, [watcher, present] {
+                        present();
+                        watcher->deleteLater();
+                    });
+                    watcher->setFuture(picture);
+                }
+            }, Qt::SingleShotConnection);
+    }
+#endif
+    if (startupProbe) {
+        _openPreparedVideo = [this, startupFile, probe = *startupProbe] {
+            _mainWindow->_openFile(startupFile, &probe);
+        };
+    } else {
+        _openAfterShow = startupFile;
+    }
+
     runtimeLifecycleLog(
         QStringLiteral("ApplicationRuntime"),
         QStringLiteral("startup"),
@@ -518,6 +611,7 @@ Application::Application(int& argc, char** argv)
 
 Application::~Application()
 {
+    if (!_mainWindow) return;
     // Emergency final exit only; ordinary close is asynchronous in MainWindow.
     RecordingService::shutdownAndDrainAll();
     // Detach plugin UI while its hosts still exist. Destroy windows here,
@@ -537,9 +631,12 @@ Application::~Application()
 
 bool Application::isAutomationMode() const
 {
-    return _backgroundAutomationMode ||
-        _captureUiMode ||
-        _codexWorkbenchSmokeMode ||
+    return _backgroundAutomationMode || _hasAutomationTask();
+}
+
+bool Application::_hasAutomationTask() const
+{
+    return _captureUiMode ||
         _playerSmokeMode ||
         _compareExportSmokeMode ||
         _recordingSmokeMode ||
@@ -583,9 +680,6 @@ int Application::run()
     }
     if (_captureUiMode) {
         return _runUiCapture();
-    }
-    if (_codexWorkbenchSmokeMode) {
-        return _runCodexWorkbenchSmoke();
     }
     if (_playerSmokeMode) {
         return _runPlayerSmokeTest();
@@ -639,7 +733,62 @@ int Application::run()
         return _runPhase14Stress();
     }
 
+    if (_openPreparedVideo) {
+        const auto* playback = dynamic_cast<PlaybackController*>(_mainWindow->playbackController());
+        if (property("cgplay.awaitOpeningPicture").toBool() && !_backgroundAutomationMode) {
+            // A zero timer queued before show can run the regular open ahead of the
+            // first desktop composition. Start it on the next event after the source
+            // swap, with a deadline for minimized windows or unavailable graphics.
+            auto* viewport = _mainWindow->viewerWidget()->viewport();
+            auto* start = new QTimer(_mainWindow.get());
+            start->setSingleShot(true);
+            connect(_mainWindow.get(), &MainWindow::mediaOpenRequested, start, [start] {
+                start->stop();
+                start->deleteLater();
+            });
+            connect(start, &QTimer::timeout, start, [start, open = _openPreparedVideo] {
+                start->deleteLater();
+                open();
+            });
+            connect(viewport, &QOpenGLWidget::frameSwapped, start, [start, viewport] {
+                if (start->isActive() && viewport->hasDrawnSourceFrame()) start->start(0);
+            });
+            start->start(100);
+        } else if (playback && playback->startupVideoReady()) {
+            // Let the stopped player decode while Qt realizes the native viewport.
+            _mainWindow->_openingBeforeShow = true;
+            _openPreparedVideo();
+            _mainWindow->_openingBeforeShow = false;
+        } else {
+            QTimer::singleShot(0, _mainWindow.get(), _openPreparedVideo);
+        }
+        _openPreparedVideo = {};
+    }
+#ifdef Q_OS_WIN
+    if (property("cgplay.explorerVideo").toBool()) {
+        const HWND hwnd = reinterpret_cast<HWND>(_mainWindow->winId());
+        // This attribute is write-only on Windows. The new window starts
+        // with normal system transitions; restore them after its first show.
+        const BOOL disable = TRUE;
+        if (SUCCEEDED(DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &disable, sizeof(disable)))) {
+            QTimer::singleShot(300, _mainWindow.get(), [hwnd] {
+                const BOOL disable = FALSE;
+                DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &disable, sizeof(disable));
+            });
+        }
+    }
+#endif
     _mainWindow->show();
+#ifdef Q_OS_WIN
+    if (property("cgplay.explorerVideo").toBool()) {
+        _mainWindow->raise();
+        _mainWindow->activateWindow();
+    }
+    if (property("cgplay.prepareNext").toBool())
+        // Let DWM compose this player's first frame before a second process
+        // begins loading Qt and the graphics driver.
+        QTimer::singleShot(150, this, &explorer_video::prepareNext);
+#endif
     QTimer::singleShot(0, this, [this] {
         int visiblePlatformWindows = 0;
         int hiddenAutomationWindows = 0;
@@ -662,14 +811,7 @@ int Application::run()
                 {QStringLiteral("hiddenTopLevelWindows"), hiddenAutomationWindows}
             });
     });
-    const QStringList args = arguments();
-    for (int i = 1; i < args.size(); ++i) {
-        const QFileInfo fi(args[i]);
-        if (fi.exists()) {
-            _mainWindow->openFile(args[i]);
-            break;
-        }
-    }
+    if (!_openAfterShow.isEmpty()) _mainWindow->openFile(_openAfterShow);
     return exec();
 }
 
@@ -1010,10 +1152,6 @@ void Application::_activateView(ViewerWidget* viewer)
     if (!viewer) {
         return;
     }
-    QCoreApplication::instance()->setProperty(
-        "cgplay.codex.activeViewport",
-        QVariant::fromValue<qulonglong>(reinterpret_cast<qulonglong>(viewer->viewport())));
-
     const QString newViewId = viewer->viewId();
     if (newViewId.isEmpty() || _activeViewId == newViewId) {
         return;
@@ -1161,7 +1299,7 @@ void Application::_initStyle()
 
     setStyleSheet(R"(
         QMainWindow { background: transparent; }
-        * { font-family: "Segoe UI", sans-serif; font-size: 13px; }
+        * { font-family: "Segoe UI", "Microsoft YaHei UI"; font-size: 13px; }
         QToolTip { color: #D8DEE7; background: rgba(18,23,29,0.94); border: 1px solid rgba(255,255,255,0.10); padding: 6px 10px; border-radius: 6px; }
         QMenuBar { background: rgba(11,16,22,0.86); color: #D8DEE7; border: none; padding: 0; }
         QMenuBar::item { padding: 8px 14px; background: transparent; }
@@ -1389,7 +1527,8 @@ void Application::refreshAppearanceSettings()
     setProperty("cgplay.borderColor", tokens.borderNormal.name(QColor::HexArgb));
     setProperty("cgplay.accentColor", tokens.accentNormal.name(QColor::HexArgb));
     setProperty("cgplay.useConfiguredBackdrop", true);
-    setPalette(cgplay::buildThemePalette(tokens));
+    const QPalette themePalette = cgplay::buildThemePalette(tokens);
+    if (palette() != themePalette) setPalette(themePalette);
 
     const auto surfaceCssColor = [](QColor color, int opacity) {
         color.setAlpha(qRound(qBound(0, opacity, 100) * 255.0 / 100.0));
@@ -1454,7 +1593,9 @@ void Application::refreshAppearanceSettings()
         .arg(tokens.subtitleBackground.name(QColor::HexArgb))
         .arg(tokens.surfaceViewer.name(QColor::HexArgb));
     const QString baseStyle = property("cgplay.baseStyleSheet").toString();
-    setStyleSheet((baseStyle.isEmpty() ? styleSheet() : baseStyle) + css);
+    // Qt repolishes every existing widget even when given the same stylesheet.
+    const QString appStyle = (baseStyle.isEmpty() ? styleSheet() : baseStyle) + css;
+    if (styleSheet() != appStyle) setStyleSheet(appStyle);
     // Theme refresh used to enumerate every widget repeatedly for provider
     // panels, button restoration and named button styling.  Capture one stable
     // snapshot for this pass; refreshTheme does not create user widgets.
@@ -1606,14 +1747,12 @@ void Application::refreshAppearanceSettings()
         }
         const QString dockStyle = QStringLiteral(
             "QDockWidget{background:%1;color:%2;border:0;}"
-            "QDockWidget::title{background:%4;padding:10px 12px;color:%2;font-weight:600;border:0;}")
+            "QDockWidget::title{background:%3;padding:10px 12px;color:%2;font-weight:600;border:0;}")
                 .arg(panelSurfaceCss, tokens.textPrimary.name(QColor::HexArgb),
-                 tokens.borderNormal.name(QColor::HexArgb), toolbarSurfaceCss);
-        for (const QString& dockName : {QStringLiteral("CodexAgentWorkspaceDock"), QStringLiteral("AIAgentWorkspaceDock")}) {
-            if (auto* dock = _mainWindow->findChild<QDockWidget*>(dockName)) {
-                prepareTransparentSurface(dock);
-                dock->setStyleSheet(dockStyle);
-            }
+                 toolbarSurfaceCss);
+        if (auto* dock = _mainWindow->findChild<QDockWidget*>(QStringLiteral("AIAgentWorkspaceDock"))) {
+            prepareTransparentSurface(dock);
+            dock->setStyleSheet(dockStyle);
         }
         const QString dialogStyle = QStringLiteral(
             "QDialog#CGPlaySettingsDialog{background:%1;color:%2;} QWidget#AISettingsWorkspaceWidget{background:%1;} QTabWidget::pane{background:%1;} QGroupBox{background:%3;}"
@@ -1632,13 +1771,6 @@ void Application::refreshAppearanceSettings()
         if (auto* settingsDialog = _mainWindow->findChild<QDialog*>(QStringLiteral("CGPlaySettingsDialog"))) {
             settingsDialog->setStyleSheet(dialogStyle);
         }
-        if (auto* codexWorkspace = _mainWindow->findChild<QWidget*>(QStringLiteral("CodexAgentWorkspace"))) {
-            // Codex owns a complete surface stylesheet, including the
-            // QScrollArea viewport, header, composer shell, and workbench
-            // dialog.  Calling its refresh entry point avoids re-appending a
-            // stale constructor stylesheet on every theme change.
-            QMetaObject::invokeMethod(codexWorkspace, "refreshTheme", Qt::DirectConnection);
-        }
         if (_mainWindow->menuBar()) {
             _mainWindow->menuBar()->setStyleSheet(QStringLiteral("QMenuBar{background:%1;color:%2;} QMenuBar::item:selected{background:%3;} QMenu{background:%4;color:%2;} QMenu::item:selected{background:%3;}")
                 .arg(tokens.surfaceToolbar.name(QColor::HexArgb), tokens.textPrimary.name(QColor::HexArgb), tokens.selection.name(QColor::HexArgb), tokens.surfacePanel.name(QColor::HexArgb)));
@@ -1651,22 +1783,45 @@ void Application::refreshAppearanceSettings()
     for (QWidget* widget : allWidgets) {
         if (widget) widget->update();
     }
-    const auto applyButtonStyle = [this, &tokens, buttonOpacity, mode](QWidget* widget, const QString& commandId) {
+    // Many transport controls use the default style. On Windows a miss in
+    // QSettings still probes the registry. Index existing overrides once per
+    // refresh, including changes written by a different player window.
+#ifdef Q_OS_WIN
+    QSet<QString> storedButtonKeys;
+    if (mode == cgplay::ThemeMode::Custom && _userSettings && !allWidgets.isEmpty()) {
+        const auto keys = _userSettings->allKeys();
+        for (const auto& key : keys) {
+            if (key.startsWith(QStringLiteral("appearance/button"), Qt::CaseInsensitive))
+                storedButtonKeys.insert(key.toCaseFolded());
+        }
+    }
+    const auto hasButtonKey = [&storedButtonKeys](const QString& key) {
+        return storedButtonKeys.contains(key.toCaseFolded());
+    };
+#else
+    const auto hasButtonKey = [this](const QString& key) { return _userSettings->contains(key); };
+#endif
+    const auto buttonSetting = [&](const QString& field, const QString& commandId, const QVariant& fallback = QVariant()) {
+        if (mode != cgplay::ThemeMode::Custom || !_userSettings) return fallback;
+        const QString key = QStringLiteral("appearance/%1/%2").arg(field, commandId);
+#ifdef Q_OS_WIN
+        if (!hasButtonKey(key)) return fallback;
+#endif
+        return _userSettings->value(key, fallback);
+    };
+    const auto applyButtonStyle = [&buttonSetting, &tokens, buttonOpacity](QWidget* widget, const QString& commandId) {
         if (!widget) return;
-        const auto colorSetting = [this, &commandId, mode](const QString& field, const QColor& fallback) {
-            if (mode != cgplay::ThemeMode::Custom || !_userSettings) return fallback;
-            const QColor value(_userSettings->value(QStringLiteral("appearance/%1/%2").arg(field, commandId)).toString());
+        const auto colorSetting = [&](const QString& field, const QColor& fallback) {
+            const QColor value(buttonSetting(field, commandId).toString());
             return value.isValid() ? value : fallback;
         };
-        const auto intSetting = [this, &commandId, mode](const QString& field, int fallback, int minimum, int maximum) {
-            if (mode != cgplay::ThemeMode::Custom || !_userSettings) return fallback;
+        const auto intSetting = [&](const QString& field, int fallback, int minimum, int maximum) {
             bool ok = false;
-            const int value = _userSettings->value(QStringLiteral("appearance/%1/%2").arg(field, commandId)).toInt(&ok);
+            const int value = buttonSetting(field, commandId).toInt(&ok);
             return ok ? qBound(minimum, value, maximum) : fallback;
         };
-        const auto boolSetting = [this, &commandId, mode](const QString& field, bool fallback) {
-            if (mode != cgplay::ThemeMode::Custom || !_userSettings) return fallback;
-            return _userSettings->value(QStringLiteral("appearance/%1/%2").arg(field, commandId), fallback).toBool();
+        const auto boolSetting = [&](const QString& field, bool fallback) {
+            return buttonSetting(field, commandId, fallback).toBool();
         };
         const int localOpacity = intSetting(QStringLiteral("buttonOpacity"), buttonOpacity, 30, 100);
         const QColor background = cgplay::composeSurface(colorSetting(QStringLiteral("buttonColor"), tokens.surfacePanel), tokens.surfaceToolbar, localOpacity);
@@ -1829,7 +1984,7 @@ void Application::refreshAppearanceSettings()
             if (styleId.isEmpty()) continue;
             bool hasOverride = false;
             for (const QString& field : styleFields) {
-                if (_userSettings->contains(QStringLiteral("appearance/%1/%2").arg(field, styleId))) {
+                if (hasButtonKey(QStringLiteral("appearance/%1/%2").arg(field, styleId))) {
                     hasOverride = true;
                     break;
                 }
@@ -1842,7 +1997,8 @@ void Application::refreshAppearanceSettings()
         const int opacity = qBound(40, _userSettings ? _userSettings->value(QStringLiteral("appearance/windowOpacity"), 100).toInt() : 100, 100);
         _mainWindow->setWindowOpacity(opacity / 100.0);
 #ifdef Q_OS_WIN
-        const HWND hwnd = reinterpret_cast<HWND>(_mainWindow->winId());
+        // An opaque window needs no layered-style correction until it has an HWND.
+        const HWND hwnd = reinterpret_cast<HWND>(opacity < 100 ? _mainWindow->winId() : _mainWindow->internalWinId());
         if (hwnd) {
             LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
             if (opacity < 100) {
@@ -1920,10 +2076,6 @@ void Application::_parseArgs()
             if (ok && value > 0) {
                 _captureUiHeight = value;
             }
-        } else if (arg == QStringLiteral("--smoke-codex-workbench")) {
-            _codexWorkbenchSmokeMode = true;
-        } else if (arg == QStringLiteral("--smoke-codex-workbench-output")) {
-            _codexWorkbenchSmokeOutput = nextValue(arg);
         } else if (arg == QStringLiteral("--compare-export-smoke")) {
             _compareExportSmokeMode = true;
             _compareExportSmokeA = nextValue(arg);

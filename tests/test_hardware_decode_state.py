@@ -9,7 +9,7 @@ ROOT = Path(__file__).resolve().parents[1]
 class HardwareDecodeStateTests(unittest.TestCase):
     def test_real_manager_request_fallback_and_persistence(self):
         report = run_native('hardware')
-        self.assertEqual(5, len(report['cases']))
+        self.assertEqual(9, len(report['cases']))
         self.assertTrue(report['backgroundMode'])
         self.assertEqual(0, report['visiblePlatformWindows'])
 

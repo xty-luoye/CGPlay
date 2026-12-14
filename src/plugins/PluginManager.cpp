@@ -151,6 +151,9 @@ QStringList PluginManager::loadPluginsFromDirectory(const QString& directoryPath
 
     const QFileInfoList entries = pluginDir.entryInfoList(QDir::Files);
     for (const QFileInfo& fileInfo : entries) {
+        // Older installations may still contain the retired workbench binary.
+        if (fileInfo.completeBaseName().compare(QStringLiteral("CGPlayCodexPlugin"), Qt::CaseInsensitive) == 0)
+            continue;
         if (!QLibrary::isLibrary(fileInfo.absoluteFilePath())) {
             continue;
         }

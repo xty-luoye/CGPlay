@@ -1,16 +1,22 @@
 #include "QuickLookApp.h"
 #include "component/ComponentManager.h"
+#include "common/jobs/JobSystem.h"
 
 #include <QApplication>
 #include <QIcon>
+#include <QScopeGuard>
 #include <QSharedMemory>
 #include <QSurfaceFormat>
+#include <QtConcurrent/QtConcurrentRun>
 
 #include <windows.h>
 
 int main(int argc, char* argv[])
 {
     const HRESULT comResult = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    const auto releaseCom = qScopeGuard([comResult] {
+        if (SUCCEEDED(comResult)) CoUninitialize();
+    });
 
     QApplication::setHighDpiScaleFactorRoundingPolicy(
         Qt::HighDpiScaleFactorRoundingPolicy::PassThrough);
@@ -28,31 +34,25 @@ int main(int argc, char* argv[])
     app.setApplicationName("CGPlayQuickLook");
     app.setWindowIcon(QIcon(QStringLiteral(":/cgplay/CGPlay.png")));
 
+    QSharedMemory sharedMemory(QStringLiteral("CGPlayQuickLookSingleton"));
+    if (!sharedMemory.create(1)) return 0;
+
     cgplay::ComponentManager& componentManager = cgplay::ComponentManager::instance();
     const QString envManifest = QString::fromLocal8Bit(
         qgetenv("CGPLAY_MANIFEST_URL")).trimmed();
     if (!envManifest.isEmpty()) {
         componentManager.setManifestUrl(envManifest);
     }
-    QString manifestError;
-    componentManager.refreshRemoteManifest(&manifestError);
-
-    QSharedMemory sharedMemory(QStringLiteral("CGPlayQuickLookSingleton"));
-    if (!sharedMemory.create(1)) {
-        return 0;
-    }
-
     cgplay::quicklook::QuickLookApp quickLook;
-    if (!quickLook.start()) {
-        if (SUCCEEDED(comResult)) {
-            CoUninitialize();
-        }
-        return 1;
-    }
+    if (!quickLook.start()) return 1;
 
-    const int exitCode = app.exec();
-    if (SUCCEEDED(comResult)) {
-        CoUninitialize();
-    }
-    return exitCode;
+    // The tray and its standby player can use the bundled or cached manifest.
+    cgplay::JobContext refreshContext;
+    auto refresh = QtConcurrent::run([&componentManager, &refreshContext] {
+        componentManager.refreshRemoteManifest(refreshContext);
+    });
+    const int result = app.exec();
+    refreshContext.cancel();
+    refresh.waitForFinished();
+    return result;
 }

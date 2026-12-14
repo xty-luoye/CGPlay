@@ -85,7 +85,7 @@ QVariant PlaylistModel::data(const QModelIndex& index, int role) const
         return shot.height;
     case FrameCountRole:
         return shot.frameCount();
-    case Qt::UserRole + 10:
+    case FpsRole:
         return shot.fps;
     case Qt::ToolTipRole:
         return QString("%1\n%2  frames %3–%4")
@@ -120,15 +120,17 @@ Qt::DropActions PlaylistModel::supportedDropActions() const
     return Qt::CopyAction | Qt::MoveAction;
 }
 
-bool PlaylistModel::dropMimeData(const QMimeData* data, Qt::DropAction /*action*/,
+bool PlaylistModel::dropMimeData(const QMimeData* data, Qt::DropAction action,
                                   int /*row*/, int /*col*/, const QModelIndex& /*parent*/)
 {
-    if (!data->hasUrls()) return false;
+    if (action == Qt::IgnoreAction) return true;
+    if (!data || !data->hasUrls() || !(supportedDropActions() & action)) return false;
     QStringList paths;
     for (const auto& url : data->urls()) {
-        if (url.isLocalFile()) paths << url.toLocalFile();
+        if (url.isLocalFile() && !url.toLocalFile().isEmpty()) paths << url.toLocalFile();
     }
-    if (!paths.isEmpty()) addPaths(paths);
+    if (paths.isEmpty()) return false;
+    addPaths(paths);
     return true;
 }
 
@@ -140,19 +142,28 @@ void PlaylistModel::addPath(const QString& path)
 
 void PlaylistModel::addPath(const QString& path, double fpsOverride)
 {
+    _addPaths({path}, fpsOverride);
+}
+
+void PlaylistModel::_addPaths(const QStringList& paths, double fpsOverride)
+{
     // Insert immediately so selection and caller-visible row order stay stable.
     // Only metadata discovery moves to the worker; all model/QPixmap work stays here.
+    const int count = static_cast<int>(paths.size() - paths.count(QString()));
+    if (!count) return;
+    const int first = rowCount();
     MediaInfo pending;
     pending.fps = fpsOverride > 0.0 ? fpsOverride : 24.0;
-    ShotItem item = _buildShotItem(path, _previewSettings, fpsOverride, &pending);
-    if (!item.isValid()) return;
-    item.fps = fpsOverride > 0.0 ? fpsOverride : 0.0;
-    item._metadataReady = path.startsWith(QStringLiteral(":/cgplay/"));
-
-    beginInsertRows({}, static_cast<int>(_shots.size()), static_cast<int>(_shots.size()));
-    _shots.push_back(std::move(item));
+    beginInsertRows({}, first, first + count - 1);
+    for (const QString& path : paths) {
+        if (path.isEmpty()) continue;
+        ShotItem item = _buildShotItem(path, _previewSettings, fpsOverride, &pending);
+        item.fps = fpsOverride > 0.0 ? fpsOverride : 0.0;
+        item._metadataReady = path.startsWith(QStringLiteral(":/cgplay/"));
+        _shots.push_back(std::move(item));
+    }
     endInsertRows();
-    _queueMetadata(static_cast<int>(_shots.size()) - 1, fpsOverride);
+    for (int row = first; row < first + count; ++row) _queueMetadata(row, fpsOverride);
 }
 
 void PlaylistModel::addPath(const QString& path, const MediaInfo& mediaInfo, double fpsOverride)
@@ -182,14 +193,14 @@ void PlaylistModel::updateMetadata(int row, const MediaInfo& mediaInfo, double f
     shot.fps = updated.fps;
     shot.firstFrame = updated.firstFrame;
     shot.lastFrame = updated.lastFrame;
-    _cancelUnusedMetadataRequest(token);
+    if (token) _cancelUnusedMetadataRequests({token});
     Q_EMIT dataChanged(index(row), index(row));
     _queueThumbnail(updated.path);
 }
 
 void PlaylistModel::addPaths(const QStringList& paths)
 {
-    for (const auto& p : paths) addPath(p);
+    _addPaths(paths, 0.0);
 }
 
 void PlaylistModel::rebuildThumbnails(const OcioManager::PreviewTransformSettings& previewSettings)
@@ -229,23 +240,42 @@ void PlaylistModel::addShot(ShotItem shot)
 
 void PlaylistModel::removeShotAt(int index)
 {
-    if (index < 0 || index >= static_cast<int>(_shots.size())) return;
-    const QString path = _shots[index].path;
-    const quint64 token = _shots[index]._metadataToken;
-    beginRemoveRows({}, index, index);
-    _shots.erase(_shots.begin() + index);
-    if (_currentIndex == index) _currentIndex = -1;
-    else if (_currentIndex > index) --_currentIndex;
-    endRemoveRows();
-    if (!_shots.empty()) Q_EMIT dataChanged(this->index(0), this->index(rowCount() - 1), {Qt::BackgroundRole});
-    _cancelUnusedMetadataRequest(token);
-    if (std::none_of(_shots.begin(), _shots.end(), [&path](const ShotItem& s) { return s.path == path; })) {
-        _thumbnailQueue.removeAll(path);
-        for (const auto& job : _thumbnailJobs) {
-            if (job && job->property("cgplay.thumbnailPath").toString() == path) {
-                job->setProperty("cgplay.thumbnailCanceled", true);
-                job->cancel();
-            }
+    removeShots({index});
+}
+
+void PlaylistModel::removeShots(QList<int> rows)
+{
+    rows.removeIf([this](int row) { return row < 0 || row >= rowCount(); });
+    if (rows.isEmpty()) return;
+    std::sort(rows.begin(), rows.end());
+    rows.erase(std::unique(rows.begin(), rows.end()), rows.end());
+    QSet<QString> paths;
+    QSet<quint64> tokens;
+    for (const int row : std::as_const(rows)) {
+        const auto& shot = _shots[row];
+        paths.insert(shot.path);
+        if (shot._metadataToken) tokens.insert(shot._metadataToken);
+    }
+    // Remove contiguous spans backwards. Filtered-out rows and surviving
+    // persistent indexes must keep their identities.
+    for (int i = static_cast<int>(rows.size()) - 1; i >= 0;) {
+        const int last = rows[i];
+        while (i > 0 && rows[i - 1] == rows[i] - 1) --i;
+        const int first = rows[i--];
+        beginRemoveRows({}, first, last);
+        _shots.erase(_shots.begin() + first, _shots.begin() + last + 1);
+        if (_currentIndex > last) _currentIndex -= last - first + 1;
+        else if (_currentIndex >= first) _currentIndex = -1;
+        endRemoveRows();
+    }
+    _cancelUnusedMetadataRequests(std::move(tokens));
+    for (const auto& shot : _shots) paths.remove(shot.path);
+    if (paths.isEmpty()) return;
+    _thumbnailQueue.removeIf([&paths](const QString& path) { return paths.contains(path); });
+    for (const auto& job : _thumbnailJobs) {
+        if (job && paths.contains(job->property("cgplay.thumbnailPath").toString())) {
+            job->setProperty("cgplay.thumbnailCanceled", true);
+            job->cancel();
         }
     }
 }
@@ -284,22 +314,32 @@ void PlaylistModel::moveDown(int index)
 
 void PlaylistModel::sort(bool ascending)
 {
-    beginResetModel();
+    if (rowCount() < 2) return;
     // Sort an index permutation so duplicate paths and names retain row identity.
     std::vector<int> order(_shots.size());
     for (int i = 0; i < rowCount(); ++i) order[i] = i;
     std::stable_sort(order.begin(), order.end(), [this, ascending](int a, int b) {
         return ascending ? (_shots[a].name < _shots[b].name) : (_shots[a].name > _shots[b].name);
     });
-    const int previous = _currentIndex;
+    // A sort reorders existing items. A model reset would also invalidate
+    // the selection and pending media opens held by persistent indexes.
+    Q_EMIT layoutAboutToBeChanged({}, QAbstractItemModel::VerticalSortHint);
+    const auto before = persistentIndexList();
+    std::vector<int> newRows(_shots.size());
     std::vector<ShotItem> sorted;
     sorted.reserve(_shots.size());
     for (int i = 0; i < static_cast<int>(order.size()); ++i) {
-        if (order[i] == previous) _currentIndex = i;
+        newRows[order[i]] = i;
         sorted.push_back(std::move(_shots[order[i]]));
     }
     _shots = std::move(sorted);
-    endResetModel();
+    if (_currentIndex >= 0) _currentIndex = newRows[_currentIndex];
+    QModelIndexList after;
+    after.reserve(before.size());
+    for (const auto& oldIndex : before)
+        after.append(index(newRows[oldIndex.row()], oldIndex.column()));
+    changePersistentIndexList(before, after);
+    Q_EMIT layoutChanged({}, QAbstractItemModel::VerticalSortHint);
 }
 
 const ShotItem& PlaylistModel::shotAt(int index) const
@@ -381,14 +421,14 @@ void PlaylistModel::_queueMetadata(int row, double fpsOverride)
         shot._metadataToken = _activeMetadata.token;
         return;
     }
-    for (const auto& request : _metadataQueue) {
-        if (request.path == shot.path && request.fpsOverride == fpsOverride) {
-            shot._metadataToken = request.token;
-            return;
-        }
+    const auto key = qMakePair(shot.path, fpsOverride);
+    if (const auto token = _queuedMetadataTokens.value(key)) {
+        shot._metadataToken = token;
+        return;
     }
     MetadataRequest request{++_nextMetadataToken, shot.path, fpsOverride};
     shot._metadataToken = request.token;
+    _queuedMetadataTokens.insert(key, request.token);
     _metadataQueue.enqueue(request);
     _startNextMetadata();
 }
@@ -398,6 +438,7 @@ void PlaylistModel::_startNextMetadata()
     // Canceled work still occupies this slot until its worker acknowledges it.
     if (_metadataJob || _metadataQueue.isEmpty()) return;
     const MetadataRequest request = _metadataQueue.dequeue();
+    _queuedMetadataTokens.remove({request.path, request.fpsOverride});
     const quint64 generation = _metadataGeneration;
     const auto media = std::make_shared<MediaInfo>();
     auto* job = JobRunner::start(QStringLiteral("playlist.metadata"), this, 8000,
@@ -448,17 +489,23 @@ void PlaylistModel::_cancelMetadataJobs()
 {
     ++_metadataGeneration;
     _metadataQueue.clear();
+    _queuedMetadataTokens.clear();
     if (_metadataJob) _metadataJob->cancel();
 }
 
-void PlaylistModel::_cancelUnusedMetadataRequest(quint64 token)
+void PlaylistModel::_cancelUnusedMetadataRequests(QSet<quint64> tokens)
 {
-    if (!token || std::any_of(_shots.begin(), _shots.end(), [token](const ShotItem& s) {
-            return s._metadataToken == token;
-        })) return;
-    _metadataQueue.erase(std::remove_if(_metadataQueue.begin(), _metadataQueue.end(),
-        [token](const MetadataRequest& r) { return r.token == token; }), _metadataQueue.end());
-    if (_metadataJob && _activeMetadata.token == token) {
+    if (tokens.isEmpty()) return;
+    for (const auto& shot : _shots) {
+        tokens.remove(shot._metadataToken);
+        if (tokens.isEmpty()) return;
+    }
+    _metadataQueue.removeIf([this, &tokens](const MetadataRequest& request) {
+        if (!tokens.contains(request.token)) return false;
+        _queuedMetadataTokens.remove({request.path, request.fpsOverride});
+        return true;
+    });
+    if (_metadataJob && tokens.contains(_activeMetadata.token)) {
         _metadataJob->cancel();
         _activeMetadata.token = 0; // A later re-add must not join this canceled request.
     }
@@ -652,6 +699,7 @@ void PlaylistModel::fromJson(const QJsonObject& root)
             s.statusColor = QColor(o["status_color"].toString());
         _shots.push_back(s);
     }
+    if (_currentIndex < 0 || _currentIndex >= rowCount()) _currentIndex = -1;
     endResetModel();
     for (int row = 0; row < static_cast<int>(_shots.size()); ++row) {
         const double fps = _shots[static_cast<size_t>(row)].fps;

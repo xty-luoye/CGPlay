@@ -1,5 +1,7 @@
 #include "ApplicationInternal.h"
 #include "CommandPresentation.h"
+#include <algorithm>
+#include <utility>
 
 namespace cgplay {
 void MainWindow::_refreshCommandPresentation()
@@ -248,7 +250,7 @@ void showHelpDocument(QWidget* parent, const QString& title, const QString& html
 QString cgplayAboutHtml()
 {
     const QString version = QCoreApplication::applicationVersion().isEmpty()
-        ? QStringLiteral("1.0.8.02")
+        ? QStringLiteral("1.0.8.03")
         : QCoreApplication::applicationVersion();
     return QStringLiteral(
         "<h2>CGPlay %1</h2>"
@@ -259,11 +261,9 @@ QString cgplayAboutHtml()
         "<li>A/B 对比、批注、审片报告、完整视频与带批注视频导出</li>"
         "<li>字幕识别与翻译、当前画面识别、HDR/媒体信息分析</li>"
         "<li>LUT/OCIO 色彩管理与 ACES 工作流</li>"
-        "<li>播放器内置 RVLite Codex 工作台，可调用无界面的 Codex CLI 运行核心</li>"
         "<li>Windows 资源管理器 QuickLook：选中文件后按 Space 快速预览</li>"
         "</ul>"
-        "<p>完整版内置 Codex CLI、FFmpeg、Python、Qt WebEngine 与导出/AI 运行环境，"
-        "无需另外安装 Codex 桌面应用。</p>"
+        "<p>完整版内置 Codex CLI、FFmpeg、Python 与导出/AI 运行环境。</p>"
         "<p><a href=\"https://cgplay-app.netlify.app/\">CGPlay 官方网站</a>　"
         "<a href=\"https://github.com/xty-luoye/CGPlay/releases\">备用发布页</a></p>")
         .arg(version.toHtmlEscaped());
@@ -586,19 +586,27 @@ protected:
         const qreal noiseDpr = devicePixelRatioF();
         if (_noise.isNull() || _noiseSize != size() ||
             _noiseDpr != noiseDpr || _noiseConfigured != useConfigured) {
-            _noise = QPixmap(QSize(qCeil(width() * noiseDpr), qCeil(height() * noiseDpr)));
-            _noise.setDevicePixelRatio(noiseDpr);
-            _noise.fill(Qt::transparent);
-            QPainter noisePainter(&_noise);
-            noisePainter.setPen(Qt::NoPen);
-            for (int y = 0; y < height(); y += 6) {
+            QImage image(qCeil(width() * noiseDpr), qCeil(height() * noiseDpr),
+                         QImage::Format_ARGB32_Premultiplied);
+            image.fill(Qt::transparent);
+            for (int y = 0; !image.isNull() && y < height(); y += 6) {
+                const int top = qRound(y * noiseDpr);
+                const int bottom = qRound((y + 1) * noiseDpr);
                 for (int x = 0; x < width(); x += 6) {
                     const quint32 seed = static_cast<quint32>((x + 11) * 73856093u ^ (y + 17) * 19349663u);
                     const int alpha = useConfigured ? 1 + static_cast<int>(seed % 3u) : 2 + static_cast<int>(seed % 5u);
-                    noisePainter.setBrush(QColor(255, 255, 255, alpha));
-                    noisePainter.drawRect(x, y, 1, 1);
+                    const int left = qRound(x * noiseDpr);
+                    const int right = qRound((x + 1) * noiseDpr);
+                    // White premultiplied by alpha has the same value in all four channels.
+                    const QRgb pixel = qRgba(alpha, alpha, alpha, alpha);
+                    for (int row = top; row < bottom; ++row) {
+                        auto* pixels = reinterpret_cast<QRgb*>(image.scanLine(row));
+                        std::fill(pixels + left, pixels + right, pixel);
+                    }
                 }
             }
+            image.setDevicePixelRatio(noiseDpr);
+            _noise = QPixmap::fromImage(std::move(image));
             _noiseSize = size();
             _noiseDpr = noiseDpr;
             _noiseConfigured = useConfigured;

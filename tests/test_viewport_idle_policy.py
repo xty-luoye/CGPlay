@@ -17,6 +17,7 @@ import unittest
 import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[1]
+PLAYER_BUILD = Path(os.environ.get("CGPLAY_TEST_BUILD_ROOT", ROOT / "build_win_full"))
 SOURCE = ROOT
 ART = ROOT / "tests/artifacts/migration_1_0_8_20261025/performance_validation/viewport"
 QT = Path(os.environ.get("CGPLAY_TEST_QT_ROOT", "E:/rjkf/CGPlay-deps/QtClean/6.5.3/msvc2019_64"))
@@ -267,6 +268,12 @@ int main(int argc,char**argv) {
     bool ok=firstFrame && maxVisible==0 && hidden["mediaDeltaSeconds"].toDouble()>.8 && seekReady;
     if (!baseline) {
         ok=ok && paused["timer_tick_count"].toDouble()<=18 && hidden["timer_tick_count"].toDouble()<=4;
+        // A settled paused viewport may poll, but should not redraw the same
+        // texture on every tick. A real frame or display edit must still draw.
+        ok=ok && paused["paint_draw_update_count"].toInt()<=1;
+        ok=ok && report["playingVisible"].toObject()["drawn_source_frame_changes"].toInt()>10;
+        ok=ok && report["seekDiagnostics"].toObject()["paint_draw_update_count"].toInt()>0;
+        ok=ok && report["settingsDiagnostics"].toObject()["paint_draw_update_count"].toInt()>0;
         ok=ok && paused["current_timer_interval_ms"].toInt()>=80 && hidden["current_timer_interval_ms"].toInt()>=250;
         ok=ok && minimized["timer_tick_count"].toDouble()<=4 && minimized["mediaDeltaSeconds"].toDouble()>.8;
         ok=ok && restorePaint && seekPaint && report["restorePaintMs"].toDouble()<150;
@@ -285,9 +292,9 @@ def _sha(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-def _native_link_libraries():
-    """Use exactly the checked-in build's existing Release link closure."""
-    project = ROOT / "build_win_full/src/CGPlay.vcxproj"
+def _native_build_settings():
+    """Match the selected Release project's headers, static SDK flags and libraries."""
+    project = PLAYER_BUILD / "src/CGPlay.vcxproj"
     namespace = {"m": "http://schemas.microsoft.com/developer/msbuild/2003"}
     tree = ET.parse(project)
     group = next(node for node in tree.findall("m:ItemDefinitionGroup", namespace)
@@ -304,7 +311,11 @@ def _native_link_libraries():
             result.append(str(path.resolve()))
         else:
             result.append(value)
-    return result
+    compile_group = group.find("m:ClCompile", namespace)
+    headers = compile_group.find("m:AdditionalIncludeDirectories", namespace).text.split(";")
+    definitions = compile_group.find("m:PreprocessorDefinitions", namespace).text.split(";")
+    return (result, [Path(p) for p in headers if p and not p.startswith("%(") and Path(p).is_dir()],
+            [d for d in definitions if d.startswith(("TL_", "TLRENDER_", "FTK_", "CGPLAY_HAS_"))])
 
 
 class ViewportIdlePolicyTests(unittest.TestCase):
@@ -321,18 +332,19 @@ class ViewportIdlePolicyTests(unittest.TestCase):
         includes = [SOURCE / "src", SOURCE / "src/common", upstream / "lib", native / "include",
                     Path("E:/rjkf/CGPlay-deps/CGV_install/include"), native / "include/Imath",
                     native / "include/SDL2", native / "include/opentimelineio", native / "include/opentime"]
-        libraries = _native_link_libraries()
+        libraries, project_headers, project_flags = _native_build_settings()
+        includes = [SOURCE / "src", SOURCE / "src/common", *project_headers, *includes[2:]]
         cmake = (
             "cmake_minimum_required(VERSION 3.21)\nproject(ViewportPolicyProbe LANGUAGES CXX)\n"
-            "set(CMAKE_CXX_STANDARD 17)\nset(CMAKE_AUTOMOC ON)\n"
+            "set(CMAKE_CXX_STANDARD 20)\nset(CMAKE_AUTOMOC ON)\n"
             "find_package(Qt6 REQUIRED COMPONENTS Core Gui Widgets OpenGL OpenGLWidgets Concurrent Network)\n"
             "add_executable(viewport_policy_probe runner.cpp\n" +
             "\n".join(f'"{path.as_posix()}"' for path in paths) + ")\n"
             "target_include_directories(viewport_policy_probe PRIVATE " +
             " ".join(f'"{path.as_posix()}"' for path in includes) + ")\n"
-            "target_compile_options(viewport_policy_probe PRIVATE /utf-8 /bigobj)\n"
-            "target_compile_definitions(viewport_policy_probe PRIVATE TL_STATIC FTK_STATIC OTIO_STATIC OPENTIME_STATIC "
-            "CGPLAY_HAS_TLRENDER=1 CGPLAY_HAS_FTK=1 NOMINMAX FTK_API_GL_4_1 OpenColorIO_SKIP_IMPORTS FTK_SDL2 FTK_NFD)\n"
+            "target_compile_options(viewport_policy_probe PRIVATE /utf-8 /bigobj /Zc:__cplusplus /permissive-)\n"
+            "target_compile_definitions(viewport_policy_probe PRIVATE OTIO_STATIC OPENTIME_STATIC "
+            "NOMINMAX OpenColorIO_SKIP_IMPORTS " + " ".join(project_flags) + ")\n"
             "target_link_libraries(viewport_policy_probe PRIVATE Qt6::Core Qt6::Gui Qt6::Widgets Qt6::OpenGL "
             "Qt6::OpenGLWidgets Qt6::Concurrent Qt6::Network " +
             " ".join(f'"{Path(value).as_posix()}"' for value in libraries) + ")\n"
@@ -350,7 +362,7 @@ class ViewportIdlePolicyTests(unittest.TestCase):
         cls.runner = build / "Release/viewport_policy_probe.exe"
         cls.source_hashes = {str(path): _sha(path) for path in paths}
         cls.fixture = ART / "fixture.mp4"
-        ffmpeg = ROOT / "build_win_full/bin/Release/ffmpeg.exe"
+        ffmpeg = PLAYER_BUILD / "bin/Release/ffmpeg.exe"
         process = subprocess.run([str(ffmpeg), "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
                                   "testsrc2=size=160x90:rate=24", "-t", "8", "-c:v", "libx264", "-pix_fmt", "yuv420p",
                                   "-g", "24", "-y", str(cls.fixture)], cwd=ROOT, capture_output=True, text=True,
@@ -363,7 +375,7 @@ class ViewportIdlePolicyTests(unittest.TestCase):
         env["QT_QPA_PLATFORM"] = "windows"
         env["QT_QPA_PLATFORM_PLUGIN_PATH"] = str(QT / "plugins/platforms")
         env["QT_PLUGIN_PATH"] = str(QT / "plugins")
-        env["PATH"] = os.pathsep.join([str(QT / "bin"), str(ROOT / "build_win_full/bin/Release"),
+        env["PATH"] = os.pathsep.join([str(QT / "bin"), str(PLAYER_BUILD / "bin/Release"),
                                        "E:/rj/CGV/tlRender-main/install-Release/bin", env.get("PATH", "")])
         self._deploy_runtime_dlls()
         command = [str(self.runner), str(self.fixture)] + (["--baseline"] if BASELINE else [])
@@ -383,7 +395,7 @@ class ViewportIdlePolicyTests(unittest.TestCase):
     def test_two_and_four_native_viewports_idle_cpu_and_polling(self):
         env = dict(os.environ, QT_QPA_PLATFORM="windows", QT_QPA_PLATFORM_PLUGIN_PATH=str(QT / "plugins/platforms"))
         env["QT_PLUGIN_PATH"] = str(QT / "plugins")
-        env["PATH"] = os.pathsep.join([str(QT / "bin"), str(ROOT / "build_win_full/bin/Release"),
+        env["PATH"] = os.pathsep.join([str(QT / "bin"), str(PLAYER_BUILD / "bin/Release"),
                                        "E:/rj/CGV/tlRender-main/install-Release/bin", env.get("PATH", "")])
         self._deploy_runtime_dlls()
         command = [str(self.runner), str(self.fixture), "--multi-window"] + (["--baseline"] if BASELINE else [])
@@ -400,7 +412,7 @@ class ViewportIdlePolicyTests(unittest.TestCase):
         self.assertEqual(0, result["visiblePlatformWindowsMax"], result)
 
     def _deploy_runtime_dlls(self):
-        deploy_runtime(self.runner, QT, (ROOT / "build_win_full/bin/Release",
+        deploy_runtime(self.runner, QT, (PLAYER_BUILD / "bin/Release",
                        Path("E:/rj/CGV/tlRender-main/install-Release/bin")))
 
 

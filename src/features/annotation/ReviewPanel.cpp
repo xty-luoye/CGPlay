@@ -15,8 +15,10 @@
 #include <QPainterPath>
 #include <QPaintEvent>
 #include <QPushButton>
+#include <QResizeEvent>
 #include <QScrollArea>
 #include <QScrollBar>
+#include <QTextLayout>
 #include <QVBoxLayout>
 
 #include <algorithm>
@@ -46,6 +48,50 @@ static QColor surfaceColor(const char* propertyName, const QColor& fallback, con
 }
 
 namespace {
+
+// QLabel's word wrapping can still truncate a single long shot name. Use
+// the same line layout for sizing and painting, without changing the note.
+class NoteLabel final : public QLabel
+{
+public:
+    NoteLabel(const QString& text, QWidget* parent) : QLabel(text, parent)
+    {
+        setTextFormat(Qt::PlainText);
+        setWordWrap(true);
+        setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    }
+
+    int heightForWidth(int width) const override { return layoutText(width, nullptr); }
+
+protected:
+    void paintEvent(QPaintEvent*) override
+    {
+        QPainter painter(this);
+        painter.setPen(palette().color(foregroundRole()));
+        layoutText(width(), &painter);
+    }
+
+private:
+    int layoutText(int width, QPainter* painter) const
+    {
+        QTextLayout layout(text().replace('\n', QChar::LineSeparator), font());
+        QTextOption options;
+        options.setWrapMode(QTextOption::WrapAtWordBoundaryOrAnywhere);
+        layout.setTextOption(options);
+        qreal height = 0;
+        layout.beginLayout();
+        for (;;) {
+            auto line = layout.createLine();
+            if (!line.isValid()) break;
+            line.setLineWidth(qMax(1, width));
+            line.setPosition(QPointF(0, height));
+            height += line.height();
+        }
+        layout.endLayout();
+        if (painter) layout.draw(painter, QPointF());
+        return qCeil(height);
+    }
+};
 
 QColor statusColor(ReviewStatus status)
 {
@@ -102,6 +148,7 @@ ReviewPanel::ReviewPanel(AnnotationManager* mgr, QWidget* parent)
 
 void ReviewPanel::_setupReviewTab(QWidget* tab)
 {
+    _reviewTab = tab;
     auto* layout = new QVBoxLayout(tab);
     layout->setContentsMargins(12, 12, 12, 10);
     layout->setSpacing(9);
@@ -120,7 +167,7 @@ void ReviewPanel::_setupReviewTab(QWidget* tab)
     notesPlus->setFixedSize(20, 20);
     notesPlus->setCursor(Qt::PointingHandCursor);
     notesPlus->setStyleSheet(QString(
-        "QPushButton{color:%1;background:rgba(10,14,18,0.54);border:1px solid %2;border-radius:6px;font-size:14px;font-weight:700;}"
+        "QPushButton{color:%1;background:rgba(10,14,18,0.54);border:1px solid %2;border-radius:6px;padding:0;font-size:14px;font-weight:700;}"
         "QPushButton:hover{color:#ffffff;border-color:rgba(255,255,255,0.16);background:rgba(255,138,61,0.14);}")
         .arg(kSec, kBorder));
     connect(notesPlus, &QPushButton::clicked, this, [this] {
@@ -149,9 +196,9 @@ void ReviewPanel::_setupReviewTab(QWidget* tab)
     connect(_search, &QLineEdit::textChanged, this, &ReviewPanel::_filter);
     layout->addWidget(_search);
 
-    auto* filterRow = new QHBoxLayout();
-    filterRow->setContentsMargins(0, 0, 0, 0);
-    filterRow->setSpacing(8);
+    _filterRow = new QBoxLayout(QBoxLayout::LeftToRight);
+    _filterRow->setContentsMargins(0, 0, 0, 0);
+    _filterRow->setSpacing(8);
 
     _statusFilter = new QComboBox(tab);
     _statusFilter->addItems({QStringLiteral("全部"), QStringLiteral("待处理"), QStringLiteral("处理中"), QStringLiteral("已解决")});
@@ -162,15 +209,16 @@ void ReviewPanel::_setupReviewTab(QWidget* tab)
         "QComboBox QAbstractItemView{background:rgba(17,22,28,0.98);color:%1;border:1px solid rgba(255,255,255,0.08);selection-background-color:rgba(255,140,50,0.18);}")
         .arg(kText));
     connect(_statusFilter, &QComboBox::currentTextChanged, this, &ReviewPanel::_filter);
-    filterRow->addWidget(_statusFilter);
+    _filterRow->addWidget(_statusFilter);
 
     _sortCombo = new QComboBox(tab);
     _sortCombo->addItems({QStringLiteral("按帧排序"), QStringLiteral("按时间排序"), QStringLiteral("按状态排序")});
     _sortCombo->setStyleSheet(_statusFilter->styleSheet());
+    _sortCombo->setFixedHeight(30);
     connect(_sortCombo, &QComboBox::currentTextChanged, this, &ReviewPanel::_filter);
-    filterRow->addWidget(_sortCombo);
+    _filterRow->addWidget(_sortCombo);
 
-    layout->addLayout(filterRow);
+    layout->addLayout(_filterRow);
 
     _scrollArea = new QScrollArea(tab);
     _scrollArea->setWidgetResizable(true);
@@ -188,10 +236,12 @@ void ReviewPanel::_setupReviewTab(QWidget* tab)
     layout->addWidget(_scrollArea, 1);
 
     auto* toolsSection = new QFrame(tab);
+    toolsSection->setObjectName(QStringLiteral("annotationToolsSection"));
     toolsSection->setStyleSheet(QString(
-        "QFrame{background:qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 rgba(19,25,32,0.66),stop:1 rgba(10,14,19,0.72));"
+        "QFrame#annotationToolsSection{background:qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 rgba(19,25,32,0.66),stop:1 rgba(10,14,19,0.72));"
         "border:1px solid rgba(255,255,255,0.06);border-radius:10px;}"));
     auto* toolsLayout = new QVBoxLayout(toolsSection);
+    _toolsSectionLayout = toolsLayout;
     toolsLayout->setContentsMargins(10, 10, 10, 10);
     toolsLayout->setSpacing(8);
 
@@ -205,10 +255,11 @@ void ReviewPanel::_setupReviewTab(QWidget* tab)
     toolsTitleRow->addStretch();
 
     auto* delButton = new QPushButton(QStringLiteral("删除"), toolsSection);
+    delButton->setObjectName(QStringLiteral("annotationDeleteSelected"));
     delButton->setFixedSize(28, 18);
     delButton->setCursor(Qt::PointingHandCursor);
     delButton->setStyleSheet(
-        "QPushButton{background:rgba(8,12,16,0.44);color:#ff7070;border:1px solid rgba(255,80,80,0.18);border-radius:5px;font-size:9px;font-weight:700;}"
+        "QPushButton{background:rgba(8,12,16,0.44);color:#ff7070;border:1px solid rgba(255,80,80,0.18);border-radius:5px;padding:0;font-size:9px;font-weight:700;}"
         "QPushButton:hover{background:rgba(220,60,60,0.14);}");
     connect(delButton, &QPushButton::clicked, this, &ReviewPanel::_deleteSelected);
     toolsTitleRow->addWidget(delButton);
@@ -224,61 +275,49 @@ void ReviewPanel::_setupReviewTab(QWidget* tab)
     layout->addWidget(toolsSection);
 }
 
+void ReviewPanel::resizeEvent(QResizeEvent* event)
+{
+    QWidget::resizeEvent(event);
+    const int width = event->size().width();
+    // Keep the note editor and both filter labels reachable after a splitter
+    // drag. Reusing the layouts preserves the selected card and scroll position.
+    const int filterWidth = _statusFilter->minimumSizeHint().width() +
+        _sortCombo->minimumSizeHint().width() + _filterRow->spacing() + 24;
+    const bool compact = width < qMax(228, filterWidth);
+    if (_compactReview == compact) return;
+    _compactReview = compact;
+    const auto direction = compact ? QBoxLayout::TopToBottom : QBoxLayout::LeftToRight;
+    _filterRow->setDirection(direction);
+    const int margin = compact ? 8 : 12;
+    _reviewTab->layout()->setContentsMargins(margin, 12, margin, 10);
+    const int inset = compact ? 6 : 10;
+    _toolsSectionLayout->setContentsMargins(inset, 10, inset, 10);
+    const int padding = compact ? 6 : 12;
+    for (int i = 0; i < _cardLayout->count(); ++i) {
+        auto* card = _cardLayout->itemAt(i)->widget();
+        if (!card) continue;
+        if (auto* header = card->findChild<QBoxLayout*>("annotationHeader"))
+            header->setDirection(direction);
+        card->layout()->setContentsMargins(padding, 11, padding, 11);
+    }
+}
+
 void ReviewPanel::_populateCards(const QVector<AnnotationItem>& anns)
 {
-    if (anns.isEmpty()) {
-        _selectedCard = nullptr;
-        while (QLayoutItem* child = _cardLayout->takeAt(0)) {
-            if (child->widget()) {
-                child->widget()->deleteLater();
-            }
-            delete child;
-        }
-        _cardLayout->addStretch();
-        return;
-    }
-
-    QVector<AnnotationItem> displayAnns = anns;
-    if (displayAnns.isEmpty()) {
-        AnnotationItem a;
-        a.id = "demo_note_1";
-        a.frame = 63;
-        a.status = ReviewStatus::Open;
-        a.author = "John";
-        a.createdTime = "2024-06-01 14:32";
-        a.comment = QString::fromUtf8("这里的云层过于自然，需要调整。");
-        displayAnns.append(a);
-
-        AnnotationItem b;
-        b.id = "demo_note_2";
-        b.frame = 252;
-        b.status = ReviewStatus::Resolved;
-        b.author = "Anna";
-        b.createdTime = "2024-06-01 14:35";
-        b.comment = QString::fromUtf8("角色背光太强，建议降低亮度。");
-        displayAnns.append(b);
-
-        AnnotationItem c;
-        c.id = "demo_note_3";
-        c.frame = 432;
-        c.status = ReviewStatus::InProgress;
-        c.author = "Mike";
-        c.createdTime = "2024-06-01 14:40";
-        c.comment = QString::fromUtf8("山体细节丢失，需要增强对比度。");
-        displayAnns.append(c);
-    }
-
     const QString selectedId = _selectedCard ? _selectedCard->property("annId").toString() : QString();
     _selectedCard = nullptr;
 
     while (QLayoutItem* child = _cardLayout->takeAt(0)) {
-        if (child->widget()) {
-            child->widget()->deleteLater();
+        if (auto* widget = child->widget()) {
+            // A nested event loop can paint or hit-test the old card before
+            // DeferredDelete runs. It may still be handling its own click.
+            widget->hide();
+            widget->deleteLater();
         }
         delete child;
     }
 
-    for (const auto& ann : displayAnns) {
+    for (const auto& ann : anns) {
         auto* card = new QFrame(_cardContainer);
         card->setFrameShape(QFrame::StyledPanel);
         card->setCursor(Qt::PointingHandCursor);
@@ -289,12 +328,16 @@ void ReviewPanel::_populateCards(const QVector<AnnotationItem>& anns)
         _applyCardStyle(card, sc, false);
 
         auto* cardLayout = new QVBoxLayout(card);
-        cardLayout->setContentsMargins(12, 11, 12, 11);
+        const int padding = _compactReview ? 6 : 12;
+        cardLayout->setContentsMargins(padding, 11, padding, 11);
         cardLayout->setSpacing(7);
 
+        auto* header = new QBoxLayout(_compactReview ? QBoxLayout::TopToBottom : QBoxLayout::LeftToRight);
+        header->setObjectName(QStringLiteral("annotationHeader"));
+        header->setSpacing(5);
         auto* topRow = new QHBoxLayout();
         topRow->setContentsMargins(0, 0, 0, 0);
-        topRow->setSpacing(8);
+        topRow->setSpacing(5);
 
         auto* dot = new QLabel(card);
         dot->setFixedSize(10, 10);
@@ -307,10 +350,12 @@ void ReviewPanel::_populateCards(const QVector<AnnotationItem>& anns)
         auto* tc = new QLabel(cardTime, card);
         tc->setObjectName(QStringLiteral("annotationTimecode"));
         tc->setStyleSheet(QString(
-            "color:%1;font-size:11px;font-weight:700;background:rgba(13,18,23,0.78);border:1px solid rgba(255,255,255,0.08);border-radius:8px;padding:4px 10px;")
+            "color:%1;font-size:11px;font-weight:700;background:rgba(13,18,23,0.78);border:1px solid rgba(255,255,255,0.08);border-radius:8px;padding:4px 5px;")
             .arg(kText));
-        topRow->addWidget(tc);
+        tc->setWordWrap(!(_mediaFps > 0.0));
+        topRow->addWidget(tc, 0, Qt::AlignVCenter);
         topRow->addStretch();
+        header->addLayout(topRow, 1);
 
         auto* editButton = new QPushButton(QStringLiteral("编辑"), card);
         editButton->setFixedHeight(22);
@@ -322,19 +367,18 @@ void ReviewPanel::_populateCards(const QVector<AnnotationItem>& anns)
         connect(editButton, &QPushButton::clicked, this, [this, annId = ann.id] {
             _requestCommentEdit(annId);
         });
-        topRow->addWidget(editButton);
-        cardLayout->addLayout(topRow);
+        header->addWidget(editButton, 0, Qt::AlignLeft);
+        cardLayout->addLayout(header);
 
         const QString comment = ann.comment.isEmpty() ? QString::fromUtf8("暂无备注") : ann.comment;
-        auto* commentLabel = new QLabel(comment, card);
-        commentLabel->setWordWrap(true);
+        auto* commentLabel = new NoteLabel(comment, card);
         commentLabel->setStyleSheet(QString("color:%1;font-size:11px;background:transparent;border:none;").arg(kText));
         cardLayout->addWidget(commentLabel);
 
         const QString metaText = QString("%1  ·  %2")
                                      .arg(ann.author.isEmpty() ? QStringLiteral("用户") : ann.author)
                                      .arg(ann.createdTime.isEmpty() ? QStringLiteral("--") : ann.createdTime);
-        auto* metaLabel = new QLabel(metaText, card);
+        auto* metaLabel = new NoteLabel(metaText, card);
         metaLabel->setStyleSheet(QString("color:%1;font-size:10px;background:transparent;border:none;").arg(kSec));
         cardLayout->addWidget(metaLabel);
 
@@ -371,14 +415,14 @@ void ReviewPanel::_setupInfoTab(QWidget* tab)
     layout->setContentsMargins(12, 12, 12, 12);
     auto* label = new QLabel(
         QStringLiteral(
-            "CGPlay 2.0\n\n"
+            "CGPlay %1\n\n"
             "快捷键\n"
             "Space  播放 / 暂停\n"
             "J / K / L  倒放 / 停止 / 正放\n"
             "Left / Right  上一帧 / 下一帧\n"
             "F  适应窗口\n"
             "F11  全屏\n"
-            "Alt + 工具键  批注工具"),
+            "Alt + 工具键  批注工具").arg(QCoreApplication::applicationVersion()),
         tab);
     label->setWordWrap(true);
     label->setStyleSheet(QString("color:%1;font-size:12px;background:transparent;").arg(kSec));

@@ -2,6 +2,7 @@
 
 #include <QElapsedTimer>
 #include <QObject>
+#include <QFuture>
 #include <QPointer>
 #include <QProcess>
 #include <QString>
@@ -10,6 +11,7 @@
 #include <atomic>
 #include <functional>
 #include <memory>
+#include <optional>
 
 namespace cgplay {
 
@@ -87,6 +89,8 @@ public:
     JobState state() const;
     int progress() const;
     QString progressMessage() const;
+    std::optional<JobOutcome> readyOutcome() const;
+    QFuture<JobOutcome> future() const { return _future; }
 
 public Q_SLOTS:
     void cancel();
@@ -105,6 +109,7 @@ private:
     void updateProgress(int percent, const QString& message);
     void complete(const JobOutcome& outcome);
 
+    QFuture<JobOutcome> _future;
     QString _id;
     JobState _state = JobState::Pending;
     int _progress = 0;

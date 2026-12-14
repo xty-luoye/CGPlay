@@ -1,4 +1,5 @@
 #include "QuickLookApp.h"
+#include "QuickLookFastStart.h"
 
 #include "ExplorerSelection.h"
 #include "QuickLookDebug.h"
@@ -30,6 +31,8 @@ constexpr DWORD kEscapeVk = VK_ESCAPE;
 QuickLookApp::QuickLookApp(QObject* parent)
     : QObject(parent)
 {
+    // Start the optional idle player while QuickLook builds its own preview window.
+    _setupTray();
     _cache = ServiceLocator::getSharedService<CacheManager>();
     if (!_cache) {
         _cache = std::make_shared<CacheManager>();
@@ -43,7 +46,6 @@ QuickLookApp::QuickLookApp(QObject* parent)
     }
     _window = new PreviewWindow(_cache, _ocio);
     _hook = new QuickLookKeyboardHook(this);
-    _setupTray();
 }
 
 QuickLookApp::~QuickLookApp()
@@ -218,6 +220,9 @@ void QuickLookApp::_setupTray()
     _trayIcon->setToolTip(QString::fromUtf8("CGPlay QuickLook"));
 
     _trayMenu = new QMenu();
+    auto* settings = new QSettings(QStringLiteral("CGPlay"), QStringLiteral("CGPlayQuickLook"), this);
+    new QuickLookFastStart(QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("CGPlay.exe")),
+                           *settings, *_trayMenu, this);
     _trayMenu->addAction(QStringLiteral("使用说明"), this, [this] {
         _showTrayMessage();
     });

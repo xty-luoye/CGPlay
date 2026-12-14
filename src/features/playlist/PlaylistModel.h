@@ -3,6 +3,8 @@
 // Qt item model for the shot/clip list
 
 #include <QAbstractListModel>
+#include <QHash>
+#include <QSet>
 #include <QString>
 #include <QIcon>
 #include <QPointer>
@@ -60,6 +62,7 @@ public:
         WidthRole,
         HeightRole,
         FrameCountRole,
+        FpsRole = Qt::UserRole + 10,
     };
 
     // Status color management
@@ -86,6 +89,7 @@ public:
     void addPaths(const QStringList& paths);
     void addShot(ShotItem shot);       // Direct shot insertion (for OTIO import)
     void removeShotAt(int index);
+    void removeShots(QList<int> rows);
     void clear();
     void moveUp(int index);
     void moveDown(int index);
@@ -113,10 +117,11 @@ private:
         QString path;
         double fpsOverride = 0.0;
     };
+    void _addPaths(const QStringList& paths, double fpsOverride);
     void _queueMetadata(int row, double fpsOverride);
     void _startNextMetadata();
     void _cancelMetadataJobs();
-    void _cancelUnusedMetadataRequest(quint64 token);
+    void _cancelUnusedMetadataRequests(QSet<quint64> tokens);
     void _queueThumbnail(const QString& path);
     void _scheduleThumbnail(const QString& path);
     void _drainThumbnailQueue();
@@ -133,6 +138,7 @@ private:
     QQueue<QString> _thumbnailQueue;
     quint64 _thumbnailGeneration = 0;
     QQueue<MetadataRequest> _metadataQueue;
+    QHash<QPair<QString, double>, quint64> _queuedMetadataTokens;
     QPointer<JobHandle> _metadataJob;
     MetadataRequest _activeMetadata;
     quint64 _activeMetadataGeneration = 0;

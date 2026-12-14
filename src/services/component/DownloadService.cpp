@@ -837,6 +837,11 @@ DownloadService& DownloadService::instance()
     return service;
 }
 
+bool DownloadService::downloadBytesForJob(const QString& url, QByteArray& out, QString* error, JobContext& context)
+{
+    return downloadBytesInternal(url, &out, error, context);
+}
+
 bool DownloadService::downloadBytesFromUrls(
     const QStringList& urls,
     QByteArray* out,

@@ -8,10 +8,14 @@ class QWidget;
 
 namespace cgplay {
 
+class JobContext;
+
 class DownloadService
 {
 public:
     static DownloadService& instance();
+
+    bool downloadBytesForJob(const QString& url, QByteArray& out, QString* error, JobContext& context);
 
     bool downloadBytesFromUrls(
         const QStringList& urls,
