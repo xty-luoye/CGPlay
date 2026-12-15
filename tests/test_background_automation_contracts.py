@@ -12,7 +12,8 @@ class BackgroundAutomationContracts(unittest.TestCase):
 
         for token in (
             "_captureUiMode",
-            "_codexWorkbenchSmokeMode",
+            "_compareExportSmokeMode",
+            "_recordingSmokeMode",
             "_playerSmokeMode",
             "_subtitleGenerationSmokeMode",
             "_subtitleCacheDisplaySmokeMode",
@@ -30,7 +31,7 @@ class BackgroundAutomationContracts(unittest.TestCase):
             "_phase14PerformanceBaselineMode",
             "_phase14StressMode",
         ):
-            self.assertIn(token, runtime)
+            self.assertIn(token, runtime.split("bool Application::_hasAutomationTask() const", 1)[1].split("}", 1)[0])
 
         self.assertIn("bool isAutomationMode() const;", header)
         self.assertIn("isAutomationMode() && !_automationVisibleMode", runtime)

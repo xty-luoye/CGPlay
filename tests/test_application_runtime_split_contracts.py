@@ -27,7 +27,6 @@ class ApplicationRuntimeSplitContracts(unittest.TestCase):
             "_runRuntimeDump",
             "_runPlaybackBenchmark",
             "_runUiCapture",
-            "_runCodexWorkbenchSmoke",
             "_runRecoveryPromptSmoke",
             "_runQwenAsrProviderSmoke",
             "_runPlayerSmokeTest",
@@ -42,9 +41,18 @@ class ApplicationRuntimeSplitContracts(unittest.TestCase):
             "_runPhase14PerformanceBaseline",
             "_runPhase14Stress",
         )
+        # Cover newly registered automation entry points as well as the fixed list.
+        import re
+        declared = (APP_DIR / "Application.h").read_text(encoding="utf-8")
+        methods = set(methods) | set(re.findall(r"\bint\s+(_run\w+Smoke)\s*\(", declared))
         for method in methods:
             signature = f"Application::{method}("
-            self.assertEqual(automation.count(signature), 1, method)
+            owner = {
+                "_runCompareExportSmoke": "MainWindowAutomationCompareExport.cpp",
+                "_runRecordingSmoke": "MainWindowAutomationRecording.cpp",
+            }.get(method)
+            source = (APP_DIR / owner).read_text(encoding="utf-8") if owner else automation
+            self.assertEqual(source.count(signature), 1, method)
             self.assertEqual(all_sources.count(signature), 1, method)
 
     def test_runtime_support_has_one_implementation_per_helper(self):

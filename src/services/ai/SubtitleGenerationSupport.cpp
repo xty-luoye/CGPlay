@@ -143,6 +143,7 @@ QString normalizeSubtitlePath(const QString& path)
 
 QString fileContentSha256(const QString& path)
 {
+    if (path.isEmpty()) return {};
     QFile file(path);
     if (!file.open(QIODevice::ReadOnly)) {
         return {};
@@ -1211,6 +1212,7 @@ QStringList splitAssFields(const QString& value, int expectedFieldCount)
 
 QVector<GeneratedSubtitleCue> readAssSubtitleFile(const QString& subtitlePath)
 {
+    if (subtitlePath.isEmpty()) return {};
     QFile file(subtitlePath);
     if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
         return {};

@@ -618,7 +618,12 @@ int Application::_runPlaybackBenchmark()
             QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
             QThread::msleep(2);
         }
-        if (std::abs(drawnSeconds() * playback->fps() - targetFrame) < .5) seekToDrawMs = wait.elapsed();
+        if (std::abs(drawnSeconds() * playback->fps() - targetFrame) < .5) {
+            seekToDrawMs = wait.elapsed();
+            if (qEnvironmentVariableIsSet("CGPLAY_BENCHMARK_CAPTURE_SEEK") &&
+                !viewport->grabFramebuffer().save(deriveSiblingArtifactPath(outputPath, QStringLiteral(".seek.png"))))
+                return 4;
+        }
         playback->forward();
     }
 
@@ -1272,7 +1277,8 @@ int Application::_runSubtitleGenerationSmoke()
             exitCode = 4;
             _mainWindow->close();
             QCoreApplication::processEvents(QEventLoop::AllEvents, 500);
-            std::exit(exitCode);
+            quit();
+            return;
         }
 
         const QJsonObject summary = report.value(QStringLiteral("summary")).toObject();
@@ -1284,7 +1290,7 @@ int Application::_runSubtitleGenerationSmoke()
         exitCode = failCount > 0 ? 5 : 0;
         _mainWindow->close();
         QCoreApplication::processEvents(QEventLoop::AllEvents, 500);
-        std::exit(exitCode);
+        quit();
     });
 
     return exec() == 0 ? exitCode : 1;

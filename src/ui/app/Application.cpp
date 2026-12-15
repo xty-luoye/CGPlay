@@ -1,5 +1,7 @@
 #include "ApplicationInternal.h"
 #include <QActionGroup>
+#include <QThreadPool>
+#include "common/MediaOutputGuard.h"
 #include <QPair>
 #include "annotation/VideoExportTask.h"
 #include "common/jobs/JobSystem.h"
@@ -215,6 +217,51 @@ MainWindow::MainWindow(std::shared_ptr<AnnotationManager> annoMgr,
         _p->sessionMgr = sessionService;
     }
     _p->sessionMgr->enableAutoSave();
+    if (!qApp->property("cgplay.workerDrainInstalled").toBool()) {
+        qApp->setProperty("cgplay.workerDrainInstalled", true);
+        // Probe and subtitle workers may still resolve application-relative
+        // tools. Drain only on process exit, while QApplication still exists.
+        connect(qApp, &QCoreApplication::aboutToQuit, qApp, [] {
+            // Benchmark and emergency exits may bypass closeEvent. Stop
+            // producers before waiting, especially 8K timeline filmstrips.
+            for (auto* widget : QApplication::topLevelWidgets()) {
+                auto* window = qobject_cast<MainWindow*>(widget);
+                if (!window) continue;
+                auto& state = *window->_p;
+                state.subtitleSession.cancelTasks();
+                if (state.timeline) state.timeline->setMediaPath({});
+                if (state.mediaProbeJob) state.mediaProbeJob->cancel();
+                const auto jobs = window->findChildren<JobHandle*>();
+                for (auto* job : jobs) job->cancel();
+            }
+            auto* pool = QThreadPool::globalInstance();
+            if (!pool->waitForDone(3000)) {
+                qWarning() << "[Shutdown] Waiting for remaining workers" << pool->activeThreadCount();
+                // Leave Qt alive for outstanding native decoders. Bound the
+                // second wait so a stalled external tool cannot hang exit.
+                if (!pool->waitForDone(7000))
+                    qWarning() << "[Shutdown] Worker drain exceeded 10 seconds";
+            }
+        });
+    }
+    if (auto* model = _p->playlist->model()) {
+        auto edited = [this] {
+            if (auto* session = dynamic_cast<SessionManager*>(_p->sessionMgr)) session->playlistEdited();
+            else _p->sessionMgr->markDirty();
+        };
+        connect(model, &PlaylistModel::rowsInserted, this, [this, edited](const QModelIndex&, int first, int last) {
+            if (first || last || _p->sessionMgr->hasSession() ||
+                _p->playlist->model()->shotAt(first).path != _p->playbackCtrl->currentPath()) edited();
+        });
+        connect(model, &PlaylistModel::rowsRemoved, this, edited);
+        connect(model, &PlaylistModel::rowsMoved, this, edited);
+        connect(model, &PlaylistModel::modelReset, this, edited);
+        connect(model, &PlaylistModel::layoutChanged, this, edited);
+        connect(model, &PlaylistModel::dataChanged, this,
+            [edited](const QModelIndex&, const QModelIndex&, const QList<int>& roles) {
+                if (roles.contains(PlaylistModel::StatusColorRole)) edited();
+            });
+    }
     _scheduleBackgroundUpdateCheck();
 
     if (!qApp->property("cgplay.benchmarkMode").toBool() &&
@@ -239,7 +286,7 @@ MainWindow::~MainWindow()
     }
     _p->subtitleSession.cancelTasks();
     _saveState();
-    if (_p->sessionMgr) {
+    if (_p->sessionMgr && !_p->sessionMgr->hasUnsavedChanges()) {
         _p->sessionMgr->clearRecovery();
     }
 }
@@ -742,14 +789,7 @@ void MainWindow::_setupMenuBar()
 
     fileMenu->addSeparator();
     fileMenu->addAction(QStringLiteral("新建会话"), this, [this] {
-        if (_p->sessionMgr->hasUnsavedChanges()) {
-            if (QMessageBox::question(
-                    this,
-                    QStringLiteral("未保存更改"),
-                    QStringLiteral("要放弃未保存的更改吗？")) != QMessageBox::Yes) {
-                return;
-            }
-        }
+        if (!_confirmSessionChange()) return;
         _p->sessionMgr->newSession();
     })->setShortcut(QKeySequence::New);
 
@@ -764,16 +804,16 @@ void MainWindow::_setupMenuBar()
     fileMenu->addAction(QStringLiteral("保存批注..."), this, [this] {
         if (!_p->currentPath.isEmpty()) {
             auto* annotationService = resolveAnnotationService(_p->annotationService, _annoMgr.get());
-            AnnotationStorage::save(
-                annotationService ? annotationService->annotations() : QVector<AnnotationItem>{},
-                AnnotationStorage::getReviewPath(_p->currentPath));
+            const auto path = AnnotationStorage::getReviewPath(_p->currentPath);
+            if (!annotationService || !AnnotationStorage::save(annotationService->annotations(), path))
+                QMessageBox::warning(this, tr("保存批注失败"), tr("无法写入 %1，请检查目录权限或另存为 JSON。").arg(path));
         }
     })->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_S));
     fileMenu->addAction(QStringLiteral("加载批注..."), this, [this] {
         const QString path = QFileDialog::getOpenFileName(
             this,
             QStringLiteral("加载批注"),
-            {},
+            _p->currentPath.isEmpty() ? QString() : QFileInfo(_p->currentPath).absolutePath(),
             tr("批注 JSON (*.review.json)"));
         if (!path.isEmpty()) {
             if (auto* annotationService = resolveAnnotationService(_p->annotationService, _annoMgr.get())) {
@@ -788,8 +828,20 @@ void MainWindow::_setupMenuBar()
         }
     });
 
+    const auto canExportReview = [this](const QString& path) {
+        MediaOutputGuard guard(path);
+        auto* list = _p->playlist->model();
+        bool conflict = guard.matches(_p->currentPath);
+        for (int row = 0; !conflict && row < list->rowCount(); ++row) {
+            const auto& shot = list->shotAt(row);
+            conflict = guard.conflicts(shot.path, shot.otioClip, shot.otioSequence ||
+                (shot.lastFrame > shot.firstFrame && MediaProbe::isStillImagePath(shot.path)));
+        }
+        if (conflict) statusBar()->showMessage(tr("导出目标与素材冲突，请重新选择。"), 10000);
+        return !conflict;
+    };
     auto* exportMenu = fileMenu->addMenu(QStringLiteral("导出"));
-    exportMenu->addAction(QStringLiteral("导出 JSON..."), this, [this] {
+    exportMenu->addAction(QStringLiteral("导出 JSON..."), this, [this, canExportReview] {
         auto* annotationService = resolveAnnotationService(_p->annotationService, _annoMgr.get());
         if (!annotationService || annotationService->count() == 0) {
             return;
@@ -799,11 +851,12 @@ void MainWindow::_setupMenuBar()
             QStringLiteral("导出 JSON"),
             QStringLiteral("review_export.json"),
             tr("JSON (*.json)"));
-        if (!path.isEmpty()) {
-            ReviewExport::exportJson(annotationService->annotations(), path);
+        if (!path.isEmpty() && canExportReview(path)) {
+            if (!ReviewExport::exportJson(annotationService->annotations(), path))
+                QMessageBox::warning(this, tr("导出批注失败"), tr("无法写入 %1，请选择其他位置重试。").arg(path));
         }
     });
-    exportMenu->addAction(QStringLiteral("导出 HTML..."), this, [this] {
+    exportMenu->addAction(QStringLiteral("导出 HTML..."), this, [this, canExportReview] {
         auto* annotationService = resolveAnnotationService(_p->annotationService, _annoMgr.get());
         if (!annotationService || annotationService->count() == 0) {
             return;
@@ -813,8 +866,9 @@ void MainWindow::_setupMenuBar()
             QStringLiteral("导出 HTML"),
             QStringLiteral("review_report.html"),
             tr("HTML (*.html)"));
-        if (!path.isEmpty()) {
-            ReviewExport::exportHtml(annotationService->annotations(), path, QFileInfo(_p->currentPath).fileName());
+        if (!path.isEmpty() && canExportReview(path)) {
+            if (!ReviewExport::exportHtml(annotationService->annotations(), path, QFileInfo(_p->currentPath).fileName()))
+                QMessageBox::warning(this, tr("导出批注失败"), tr("无法写入 %1，请选择其他位置重试。").arg(path));
         }
     });
 
@@ -829,7 +883,7 @@ void MainWindow::_setupMenuBar()
             _p->playbackCtrl->hasCompare() && !property("cgplay.compareExportBusy").toBool() &&
             !isVideoExportTaskRunning(this));
     });
-    auto* exportVideoAction = exportMenu->addAction(QStringLiteral("导出视频..."), this, [this] {
+    auto* exportVideoAction = exportMenu->addAction(QStringLiteral("导出视频..."), this, [this, canExportReview] {
         if (isVideoExportTaskRunning(this)) return;
         if (_p->currentPath.isEmpty()) {
             QMessageBox::warning(this, QStringLiteral("导出视频"), QStringLiteral("请先打开一个媒体文件。"));
@@ -847,7 +901,7 @@ void MainWindow::_setupMenuBar()
             QStringLiteral("导出视频"),
             suggestedName,
             fileFilter);
-        if (outPath.isEmpty()) {
+        if (outPath.isEmpty() || !canExportReview(outPath)) {
             return;
         }
 
@@ -963,7 +1017,7 @@ void MainWindow::_setupMenuBar()
     });
     exportVideoAction->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_E));
 
-    exportMenu->addAction(QStringLiteral("导出带批注视频..."), this, [this] {
+    exportMenu->addAction(QStringLiteral("导出带批注视频..."), this, [this, canExportReview] {
         if (isVideoExportTaskRunning(this)) return;
         auto* annotationService = resolveAnnotationService(_p->annotationService, _annoMgr.get());
         if (!annotationService || annotationService->count() == 0) {
@@ -986,7 +1040,7 @@ void MainWindow::_setupMenuBar()
             QStringLiteral("导出带批注视频"),
             suggestedName,
             fileFilter);
-        if (outPath.isEmpty()) {
+        if (outPath.isEmpty() || !canExportReview(outPath)) {
             return;
         }
 
@@ -1253,8 +1307,12 @@ void MainWindow::_setupMenuBar()
     otioMenu->addAction(QStringLiteral("导入 OTIO..."), this, [this] {
         const QString path = QFileDialog::getOpenFileName(this, QStringLiteral("导入 OTIO"), {}, tr("OTIO (*.otio)"));
         if (!path.isEmpty()) {
-            OtioImporter importer;
-            importer.importToModel(path, _p->playlist->model());
+            OtioImporter::importAsync(path, _p->playlist->model(), [this](bool ok) {
+                auto* mw = qobject_cast<QMainWindow*>(window());
+                if (mw && mw->statusBar()) mw->statusBar()->showMessage(ok
+                    ? QStringLiteral("OTIO 已导入")
+                    : QStringLiteral("未替换播放列表。请检查媒体引用、剪辑范围、间隙或导入期间的列表变更。"), 8000);
+            });
         }
     });
     otioMenu->addAction(QStringLiteral("导出 OTIO..."), this, [this] {
@@ -1263,13 +1321,11 @@ void MainWindow::_setupMenuBar()
         }
         const QString path = QFileDialog::getSaveFileName(this, QStringLiteral("导出 OTIO"), QStringLiteral("timeline.otio"), tr("OTIO (*.otio)"));
         if (!path.isEmpty()) {
-            OtioExporter exporter;
-            if (!exporter.exportToFile(path, _p->playlist->model())) {
-                QMessageBox::warning(this, QStringLiteral("OTIO 导出失败"),
-                    exporter.errorString().isEmpty()
-                        ? QStringLiteral("无法写入 OTIO 文件，请检查保存位置。")
-                        : exporter.errorString());
-            }
+            OtioExporter::exportAsync(path, _p->playlist->model(), [this](const QString& error) {
+                if (!error.isEmpty()) QMessageBox::warning(this, QStringLiteral("OTIO 导出失败"), error);
+                else if (auto* mw = qobject_cast<QMainWindow*>(window()))
+                    mw->statusBar()->showMessage(QStringLiteral("OTIO 已导出"), 3000);
+            });
         }
     });
 
@@ -2564,10 +2620,9 @@ void MainWindow::_connectSignals()
         connect(playbackSignals, &PlaybackServiceSignals::currentFrameChanged, this, [this](int frame, int) {
             _updateGeneratedSubtitleForFrame(frame);
         });
-        connect(playbackSignals, &PlaybackServiceSignals::fileOpened, this, [this](const QString&) {
-            if (_p->sessionMgr) {
+        connect(playbackSignals, &PlaybackServiceSignals::inOutPointsChanged, this, [this](int in, int out) {
+            if (_p->sessionMgr && (in >= 0 || out >= 0 || _p->sessionMgr->hasSession()))
                 _p->sessionMgr->markDirty();
-            }
         });
         connect(playbackSignals, &PlaybackServiceSignals::fileOpenFailed, this, [this](const QString& path, const QString&) {
             if (path != _p->currentPath) return;

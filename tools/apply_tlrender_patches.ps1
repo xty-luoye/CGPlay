@@ -25,6 +25,17 @@ $patches = @(
     (Join-Path $root "cmake\patches\tlrender_long_playback.patch")
 )
 
+# The 0.27.1 fork uses a different IO layout from the legacy SDK.
+$versionHeader = Join-Path $source "lib/tlRender/Core/Version.h"
+if (Test-Path -LiteralPath $versionHeader) {
+    $versionText = Get-Content -LiteralPath $versionHeader -Raw
+    if ($versionText -match 'TLRENDER_VERSION_MAJOR\s+0\b' -and
+        $versionText -match 'TLRENDER_VERSION_MINOR\s+27\b' -and
+        $versionText -match 'TLRENDER_VERSION_PATCH\s+1\b') {
+        $patches = @((Join-Path $root "cmake/patches/tlrender_seek_skip_download.patch"))
+    }
+}
+
 function Invoke-GitApply([string[]]$Arguments) {
     $process = Start-Process -FilePath "git.exe" -ArgumentList $Arguments -Wait -PassThru -WindowStyle Hidden
     return [int]$process.ExitCode

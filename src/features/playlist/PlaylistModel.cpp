@@ -9,6 +9,8 @@
 #include <QMimeData>
 #include <QPixmap>
 #include <QTimer>
+#include <QSemaphore>
+#include <memory>
 #include <QUrl>
 #include <QStringList>
 #include <QRegularExpression>
@@ -23,6 +25,9 @@ namespace {
 
 constexpr int kThumbnailStartDelayMs = 500;
 constexpr int kMaxThumbnailJobs = 2;
+// All playlist models schedule on the GUI thread. Workers release their slots
+// independently of the lifetime of the originating window.
+QSemaphore thumbnailSlots(kMaxThumbnailJobs);
 
 bool previewSettingsEqual(
     const OcioManager::PreviewTransformSettings& a,
@@ -40,7 +45,28 @@ bool previewSettingsEqual(
 // ─── Constructor / Destructor ────────────────────────────────────────────────
 PlaylistModel::PlaylistModel(QObject* parent)
     : QAbstractListModel(parent)
-{}
+{
+    auto invalidate = [this] { _indexDirty = true; };
+    connect(this, &PlaylistModel::modelReset, this, invalidate);
+    connect(this, &PlaylistModel::rowsRemoved, this, invalidate);
+    connect(this, &PlaylistModel::rowsMoved, this, invalidate);
+    connect(this, &PlaylistModel::layoutChanged, this, invalidate);
+    connect(this, &PlaylistModel::rowsInserted, this, [this](const QModelIndex&, int first, int last) {
+        if (last + 1 != rowCount()) _indexDirty = true;
+        if (!_indexDirty)
+            for (int i = first; i <= last; ++i) _pathRows[_shots[i].path].append(i);
+    });
+}
+
+QList<int> PlaylistModel::_rowsForPath(const QString& path)
+{
+    if (_indexDirty) {
+        _pathRows.clear();
+        for (int i = 0; i < rowCount(); ++i) _pathRows[_shots[i].path].append(i);
+        _indexDirty = false;
+    }
+    return _pathRows.value(path);
+}
 
 PlaylistModel::~PlaylistModel()
 {
@@ -186,6 +212,16 @@ void PlaylistModel::updateMetadata(int row, const MediaInfo& mediaInfo, double f
     const ShotItem updated = _buildShotItem(shot.path, _previewSettings, fpsOverride, &mediaInfo);
     shot._metadataToken = 0;
     shot._metadataReady = mediaInfo.error.isEmpty();
+    // Opening a clip refreshes dimensions, not its editorial range or name.
+    if (shot.otioTrack >= 0) {
+        shot.width = updated.width;
+        shot.height = updated.height;
+        shot._metadataReady = true;
+        if (token) _cancelUnusedMetadataRequests({token});
+        Q_EMIT dataChanged(index(row), index(row));
+        _queueThumbnail(updated.path);
+        return;
+    }
     shot.name = updated.name;
     shot.format = updated.format;
     shot.width = updated.width;
@@ -226,6 +262,23 @@ void PlaylistModel::rebuildThumbnails(const OcioManager::PreviewTransformSetting
     for (const auto& shot : _shots) {
         _scheduleThumbnail(shot.path);
     }
+}
+
+bool PlaylistModel::replaceShots(std::vector<ShotItem> shots)
+{
+    if (shots.empty()) return false;
+    for (const auto& shot : shots)
+        if (shot.path.trimmed().isEmpty() || !shot.isMetadataReady() || shot.lastFrame < shot.firstFrame)
+            return false;
+    _cancelMetadataJobs();
+    _cancelThumbnailJobs();
+    beginResetModel();
+    _shots.swap(shots);
+    _currentIndex = -1;
+    endResetModel();
+    // Defer disk work to the bounded thumbnail workers. Keep insertion order.
+    for (const auto& shot : _shots) _scheduleThumbnail(shot.path);
+    return true;
 }
 
 void PlaylistModel::addShot(ShotItem shot)
@@ -271,6 +324,7 @@ void PlaylistModel::removeShots(QList<int> rows)
     _cancelUnusedMetadataRequests(std::move(tokens));
     for (const auto& shot : _shots) paths.remove(shot.path);
     if (paths.isEmpty()) return;
+    _queuedThumbnails.subtract(paths);
     _thumbnailQueue.removeIf([&paths](const QString& path) { return paths.contains(path); });
     for (const auto& job : _thumbnailJobs) {
         if (job && paths.contains(job->property("cgplay.thumbnailPath").toString())) {
@@ -461,7 +515,8 @@ void PlaylistModel::_startNextMetadata()
             }
             job->deleteLater();
             if (generation == _metadataGeneration) {
-                for (int row = 0; row < static_cast<int>(_shots.size()); ++row) {
+                for (int row : _rowsForPath(request.path)) {
+                    if (row >= rowCount()) continue;
                     ShotItem& shot = _shots[static_cast<size_t>(row)];
                     if (shot._metadataToken != request.token) continue;
                     shot._metadataToken = 0;
@@ -521,13 +576,13 @@ void PlaylistModel::_queueThumbnail(const QString& path)
 
 void PlaylistModel::_scheduleThumbnail(const QString& path)
 {
-    if (path.isEmpty() || !QFileInfo::exists(path)) return;
-    if (_thumbnailQueue.contains(path)) return;
+    if (path.isEmpty() || _queuedThumbnails.contains(path)) return;
     for (const auto& job : _thumbnailJobs) {
         if (job && job->property("cgplay.thumbnailPath").toString() == path &&
             job->property("cgplay.thumbnailGeneration").toULongLong() == _thumbnailGeneration &&
             !job->property("cgplay.thumbnailCanceled").toBool()) return;
     }
+    _queuedThumbnails.insert(path);
     _thumbnailQueue.enqueue(path);
     _drainThumbnailQueue();
 }
@@ -535,16 +590,33 @@ void PlaylistModel::_scheduleThumbnail(const QString& path)
 void PlaylistModel::_drainThumbnailQueue()
 {
     while (_thumbnailJobs.size() < kMaxThumbnailJobs && !_thumbnailQueue.isEmpty()) {
-        _startThumbnail(_thumbnailQueue.dequeue());
+        if (!thumbnailSlots.available()) {
+            if (!_thumbnailRetryPending) {
+                _thumbnailRetryPending = true;
+                QTimer::singleShot(40, this, [this] {
+                    _thumbnailRetryPending = false;
+                    _drainThumbnailQueue();
+                });
+            }
+            return;
+        }
+        const auto path = _thumbnailQueue.dequeue();
+        _queuedThumbnails.remove(path);
+        _startThumbnail(path);
     }
 }
 
 void PlaylistModel::_startThumbnail(const QString& path)
 {
-    const auto shotIt = std::find_if(_shots.cbegin(), _shots.cend(), [&path](const ShotItem& shot) {
-        return shot.path == path && !shot._metadataToken && shot.thumbnail.isNull();
-    });
-    if (shotIt == _shots.cend()) return;
+    const ShotItem* shotIt = nullptr;
+    for (int row : _rowsForPath(path)) {
+        const auto& shot = _shots[row];
+        if (!shot._metadataToken && shot.thumbnail.isNull()) {
+            shotIt = &shot;
+            break;
+        }
+    }
+    if (!shotIt) return;
 
     MediaInfo media;
     media.path = shotIt->path;
@@ -561,11 +633,14 @@ void PlaylistModel::_startThumbnail(const QString& path)
     media.isVideo = MediaProbe::isVideoPath(path);
     const auto previewSettings = _previewSettings;
     const quint64 generation = _thumbnailGeneration;
+    thumbnailSlots.acquire();
+    auto permit = std::make_shared<QSemaphoreReleaser>(thumbnailSlots);
     auto* job = JobRunner::start(
         QStringLiteral("playlist.thumbnail"),
         this,
         30000,
-        [path, previewSettings, media](JobContext& context) {
+        [path, previewSettings, media, permit](JobContext& context) {
+            if (context.shouldStop() || !QFileInfo::exists(path)) return JobOutcome::canceled();
             const QImage image = ThumbnailService::makePlaylistImage(
                 path, previewSettings, &media, &context);
             if (context.isCancellationRequested()) return JobOutcome::canceled();
@@ -590,10 +665,12 @@ void PlaylistModel::_startThumbnail(const QString& path)
                 !job->property("cgplay.thumbnailCanceled").toBool()) {
                 const QImage image = outcome.value.value<QImage>();
                 if (!image.isNull()) {
-                    for (int row = 0; row < static_cast<int>(_shots.size()); ++row) {
+                    const QIcon icon(QPixmap::fromImage(image));
+                    for (int row : _rowsForPath(path)) {
+                        if (row >= rowCount()) continue;
                         ShotItem& shot = _shots[static_cast<size_t>(row)];
                         if (shot.path != path || !shot.thumbnail.isNull()) continue;
-                        shot.thumbnail = QIcon(QPixmap::fromImage(image));
+                        shot.thumbnail = icon;
                         Q_EMIT dataChanged(index(row), index(row), {Qt::DecorationRole});
                     }
                 }
@@ -606,6 +683,7 @@ void PlaylistModel::_cancelThumbnailJobs()
 {
     ++_thumbnailGeneration;
     _thumbnailQueue.clear();
+    _queuedThumbnails.clear();
     for (const auto& job : _thumbnailJobs) {
         if (job) {
             job->setProperty("cgplay.thumbnailCanceled", true);
@@ -651,6 +729,7 @@ QJsonObject PlaylistModel::toJson() const
     root["current_index"] = _currentIndex;
 
     QJsonArray arr;
+    QJsonObject headers;
     for (const auto& s : _shots) {
         QJsonObject o;
         o["path"]        = s.path;
@@ -662,18 +741,62 @@ QJsonObject PlaylistModel::toJson() const
         o["height"]      = s.height;
         o["fps"]         = s.fps;
         o["metadata_ready"] = s.isMetadataReady();
+        o["otio_track"] = s.otioTrack;
+        o["otio_sequence"] = s.otioSequence;
         o["track_kind"]  = s.trackKind;
         o["track_name"]  = s.trackName;
         if (s.statusColor.isValid())
             o["status_color"] = s.statusColor.name(QColor::HexArgb);
+        if (!s.otioClip.isEmpty()) {
+            const auto key = QString::number(s.otioTrack);
+            if (!headers.contains(key))
+                headers[key] = QJsonObject{{"timeline", s.otioTimeline}, {"stack", s.otioStack}, {"track", s.otioTrackData}};
+            o["clip"] = s.otioClip;
+        }
         arr.append(o);
     }
+    if (!headers.isEmpty()) root["otio_headers"] = headers;
     root["shots"] = arr;
     return root;
 }
 
+bool PlaylistModel::validJson(const QJsonObject& root)
+{
+    if (!root["shots"].isArray()) return false;
+    const auto rows = root["shots"].toArray();
+    const int selected = root.value("current_index").isUndefined() ? -1 : root["current_index"].toInt(-2);
+    if (selected < -1 || selected >= rows.size()) return false;
+    for (const auto& value : rows) {
+        const auto o = value.toObject();
+        const int first = o["first_frame"].toInt();
+        const int last = o["last_frame"].toInt();
+        if (o.contains("clip")) {
+            const auto header = o.contains("timeline") ? o :
+                root["otio_headers"].toObject().value(QString::number(o["otio_track"].toInt(-1))).toObject();
+            const auto clip = o["clip"].toObject();
+            const auto key = clip["active_media_reference_key"].toString();
+            const auto ref = clip["media_references"].toObject().value(key).toObject();
+            if (key.isEmpty() || o["otio_track"].toInt(-1) < 0 ||
+                !header["timeline"].toObject()["OTIO_SCHEMA"].toString().startsWith("Timeline.") ||
+                !header["stack"].toObject()["OTIO_SCHEMA"].toString().startsWith("Stack.") ||
+                !header["track"].toObject()["OTIO_SCHEMA"].toString().startsWith("Track.") ||
+                !clip["OTIO_SCHEMA"].toString().startsWith("Clip.") ||
+                (o["otio_sequence"].toBool() ? ref["target_url_base"].toString().isEmpty()
+                    : ref["target_url"].toString().trimmed().isEmpty())) return false;
+        }
+        if (o["path"].toString().trimmed().isEmpty() || last < first ||
+            (o["otio_track"].toInt(-1) >= 0 && (first < 0 || o["fps"].toDouble() <= 0)) ||
+            qint64(last) - first >= INT_MAX ||
+            (o.contains("first_frame") && o["first_frame"] != QJsonValue(first)) ||
+            (o.contains("last_frame") && o["last_frame"] != QJsonValue(last)) ||
+            (o.contains("fps") && o["fps"].toDouble(-1) < 0)) return false;
+    }
+    return true;
+}
+
 void PlaylistModel::fromJson(const QJsonObject& root)
 {
+    if (!validJson(root)) return;
     _cancelMetadataJobs();
     _cancelThumbnailJobs();
     beginResetModel();
@@ -693,6 +816,14 @@ void PlaylistModel::fromJson(const QJsonObject& root)
         s.height     = o["height"].toInt(0);
         s.fps        = o["fps"].toDouble(24.0);
         s._metadataReady = o["metadata_ready"].toBool(true);
+        s.otioTrack = o["otio_track"].toInt(-1);
+        const auto header = o.contains("timeline") ? o :
+            root["otio_headers"].toObject().value(QString::number(s.otioTrack)).toObject();
+        s.otioTimeline = header["timeline"].toObject();
+        s.otioStack = header["stack"].toObject();
+        s.otioTrackData = header["track"].toObject();
+        s.otioClip = o["clip"].toObject();
+        s.otioSequence = o["otio_sequence"].toBool();
         s.trackKind  = o["track_kind"].toString("Video");
         s.trackName  = o["track_name"].toString();
         if (o.contains("status_color"))
@@ -702,6 +833,11 @@ void PlaylistModel::fromJson(const QJsonObject& root)
     if (_currentIndex < 0 || _currentIndex >= rowCount()) _currentIndex = -1;
     endResetModel();
     for (int row = 0; row < static_cast<int>(_shots.size()); ++row) {
+        // A whole-file probe would overwrite the imported clip trim.
+        if (_shots[static_cast<size_t>(row)].otioTrack >= 0) {
+            _scheduleThumbnail(_shots[row].path);
+            continue;
+        }
         const double fps = _shots[static_cast<size_t>(row)].fps;
         _queueMetadata(row, fps > 0.0 ? fps : 0.0);
     }

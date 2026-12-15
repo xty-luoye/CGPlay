@@ -1,0 +1,45 @@
+--- a/lib/tlRender/IO/FFmpegReadVideo.cpp
++++ b/lib/tlRender/IO/FFmpegReadVideo.cpp
+@@ -1145,6 +1145,25 @@
+                 {
+                     return out;
+                 }
++                const int64_t timestamp = _avFrame->pts != AV_NOPTS_VALUE ? _avFrame->pts : _avFrame->pkt_dts;
++
++                const OTIO_NS::RationalTime time(
++                    _timeRange.start_time().value() +
++                    av_rescale_q(
++                        timestamp,
++                        _avFormatContext->streams[_avStream]->time_base,
++                        swap(_avFormatContext->streams[_avStream]->r_frame_rate)),
++                    _timeRange.duration().rate());
++
++                // Decode reference frames, but avoid synchronous GPU readback for
++                // preroll that cannot enter the output queue. Validate the first
++                // hardware surface as usual, including the software fallback.
++                if (_hwLogged && _hwAccel && _avFrame->format == _hwPixelFormat &&
++                    timestamp != AV_NOPTS_VALUE && time < currentTime)
++                {
++                    av_frame_unref(_avFrame);
++                    continue;
++                }
+                 AVFrame* frame = _avFrame;
+                 if (_hwAccel && _avFrame->format == _hwPixelFormat)
+                 {
+@@ -1194,16 +1213,6 @@
+                         _hwLogged = true;
+                     }
+                 }
+-                const int64_t timestamp = _avFrame->pts != AV_NOPTS_VALUE ? _avFrame->pts : _avFrame->pkt_dts;
+-
+-                const OTIO_NS::RationalTime time(
+-                    _timeRange.start_time().value() +
+-                    av_rescale_q(
+-                        timestamp,
+-                        _avFormatContext->streams[_avStream]->time_base,
+-                        swap(_avFormatContext->streams[_avStream]->r_frame_rate)),
+-                    _timeRange.duration().rate());
+-
+                 if (time >= currentTime)
+                 {
+                     auto image = ftk::Image::create(_info);

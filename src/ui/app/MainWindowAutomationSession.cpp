@@ -3,6 +3,7 @@
 #include <QCryptographicHash>
 #include <QEventLoop>
 #include <QSaveFile>
+#include <QScopedValueRollback>
 #ifdef Q_OS_WIN
 #include <qt_windows.h>
 #endif
@@ -57,6 +58,7 @@ QJsonArray MainWindow::_runSessionRestoreSmokeChecks(const QString& mediaPath)
         QString _path;
     } session(this, _annoMgr, _p->ocioManager, QDir(evidence).filePath("_autosave.cgsession"));
     auto* playback = _p->playbackCtrl.get();
+    QScopedValueRollback<ISessionService*> testService(_p->sessionMgr, &session);
     int loaded = 0;
     int failed = 0;
     QObject receiver;
@@ -95,7 +97,7 @@ QJsonArray MainWindow::_runSessionRestoreSmokeChecks(const QString& mediaPath)
     settle(160);
     add("Session A-B and frame restored after open", completed && loaded == 1 && playback->inPoint() == 24 &&
         playback->outPoint() == 72 && playback->currentFrame() == 48 && playback->playbackState() == 0, state());
-    add("Session successful recovery removes snapshot", !QFileInfo::exists(session.recoveryPath()) && session.hasUnsavedChanges());
+    add("Session recovery retained until explicit save", QFileInfo::exists(session.recoveryPath()) && session.hasUnsavedChanges());
     add("Session restored range screenshot", _p->timeline->grab().save(QDir(evidence).filePath("restored_range.png")));
 
     const int beforeStaleReady = loaded;
@@ -152,7 +154,19 @@ QJsonArray MainWindow::_runSessionRestoreSmokeChecks(const QString& mediaPath)
         !playback->isValid() && !preservedAfterClose.isEmpty() && digest() == preservedAfterClose, state());
 
     const QString missing = QDir(evidence).filePath("missing_media.mp4");
-    const auto missingSaved = snapshot(missing, 48, 24, 72);
+    auto* list = _p->playlist->model();
+    ShotItem sentinel;
+    sentinel.path = mediaPath;
+    sentinel.name = "keep";
+    list->addShot(sentinel);
+    list->setCurrentIndex(list->rowCount() - 1);
+    const auto previous = list->toJson();
+    auto malformed = saved;
+    malformed["playlist"] = QJsonObject{{"shots", "invalid"}};
+    add("Session invalid list preserves selection", write(malformed) && !session.loadRecovery() &&
+        list->toJson() == previous && !session.isRestoring());
+    auto missingSaved = snapshot(missing, 48, 24, 72);
+    missingSaved["playlist"] = QJsonObject{{"shots", QJsonArray{}}};
     const bool missingWritten = write(missingSaved);
     const auto missingDigest = digest();
     const int beforeFailure = failed;
@@ -163,12 +177,13 @@ QJsonArray MainWindow::_runSessionRestoreSmokeChecks(const QString& mediaPath)
     session.clearRecovery();
     add("Session load failure ends pending state", missingAccepted && failedReady && failed == beforeFailure + 1 &&
         loaded == beforeFailedLoad, state());
+    add("Session media failure preserves list", list->toJson() == previous);
     add("Session failed recovery cannot be overwritten or removed", !missingDigest.isEmpty() && digest() == missingDigest);
 
     const bool retried = restore(saved);
     settle(160);
     add("Session failure can be retried successfully", retried && playback->inPoint() == 24 && playback->outPoint() == 72 &&
-        playback->currentFrame() == 48 && !QFileInfo::exists(session.recoveryPath()), state());
+        playback->currentFrame() == 48 && QFileInfo::exists(session.recoveryPath()), state());
     const auto noPoints = snapshot(mediaPath, 0, -1, -1);
     const bool cleared = restore(noPoints);
     settle(160);
@@ -184,6 +199,20 @@ QJsonArray MainWindow::_runSessionRestoreSmokeChecks(const QString& mediaPath)
     add("Session saved project uses readiness contract", projectReady && loaded == beforeProject + 1 &&
         session.sessionPath() == project && !session.hasUnsavedChanges() && playback->inPoint() == 24 &&
         playback->outPoint() == 72 && playback->currentFrame() == 48, state());
+
+    list->setStatusColor(0, Qt::green);
+    add("Session status-only edit marks dirty", session.hasUnsavedChanges());
+    const bool savedAgain = session.save(project);
+    playback->setInPoint(25);
+    add("Session range-only edit marks dirty", savedAgain && session.hasUnsavedChanges());
+    auto invalidColor = saved;
+    invalidColor["playlist"] = QJsonObject{{"shots", QJsonArray{}}};
+    invalidColor["ocio"] = QJsonObject{{"config_path", QDir(evidence).filePath("missing.ocio")}, {"enabled", true}};
+    const auto beforeColor = list->toJson();
+    const int colorFailures = failed;
+    const bool denied = write(invalidColor) && session.loadRecovery() && waitFor([&] { return !session.isRestoring(); });
+    add("Session rejected color preserves list and path", denied && failed == colorFailures + 1 &&
+        list->toJson() == beforeColor && session.sessionPath() == project);
 
     // EXR defaults are rebound on a delayed timer. Restored view selections
     // must remain authoritative after that timer's deadline.
@@ -212,8 +241,103 @@ QJsonArray MainWindow::_runSessionRestoreSmokeChecks(const QString& mediaPath)
     openFile(other);
     const bool ordinaryReady = waitFor([&] { return _p->mediaGenerationId > beforeOrdinary && playback->isValid(); });
     add("Session ordinary media replacement clears range", ordinaryReady && !playback->hasInPoint() && !playback->hasOutPoint());
+    ShotItem clip;
+    clip.path = mediaPath;
+    clip.otioTrack = 0;
+    clip.fps = 24;
+    clip.firstFrame = 12;
+    clip.lastFrame = 35;
+    ShotItem second = clip;
+    second.firstFrame = 48;
+    second.lastFrame = 71;
+    list->replaceShots({clip, second});
+    for (int row : {0, 1}) {
+        const auto generation = _p->mediaGenerationId;
+        _openFile(mediaPath, nullptr, list->index(row));
+        const bool ready = waitFor([&] {
+            return _p->mediaGenerationId > generation && playback->isValid() && list->currentIndex() == row;
+        });
+        playback->pause();
+        const auto& item = list->shotAt(row);
+        const double scale = playback->fps() / item.fps;
+        const bool positioned = waitFor([&] { return playback->currentFrame() == qRound(item.firstFrame * scale); });
+        add(QStringLiteral("OTIO same source clip %1 uses its own range").arg(row),
+            ready && positioned && playback->inPoint() == qRound(item.firstFrame * scale) &&
+            playback->outPoint() == qRound((item.lastFrame + 1) * scale) - 1, state());
+    }
     _closeCurrentMedia();
     session.newSession();
+    add("Session new clears playlist and path", list->rowCount() == 0 && !session.hasUnsavedChanges() && !session.hasSession());
+    QJsonObject audit;
+    auto* ann=resolveAnnotationService(_p->annotationService,_annoMgr.get());
+    auto readJson=[](const QString& path){QFile f(path);if(!f.open(QIODevice::ReadOnly))return QJsonObject{};return QJsonDocument::fromJson(f.readAll()).object();};
+    auto start=snapshot(mediaPath,20,10,60);
+    list->addShot(clip);list->setCurrentIndex(0);list->setStatusColor(0,Qt::red);
+    start["playlist"]=list->toJson();
+    audit["openA"]=restore(start);
+    settle(200);
+    if(ann){ann->createNote("unsaved-A");audit["notesBefore"]=ann->count();}
+    auto invalid=snapshot(other,0,-1,-1);
+    invalid["ocio"]=QJsonObject{{"config_path",QDir(evidence).filePath("does-not-exist.ocio")},{"enabled",true}};
+    invalid["playlist"]=QJsonObject{{"shots",QJsonArray{}}};
+    audit["before"]=state();
+    audit["colorFinished"]=restore(invalid);settle(220);
+    audit["after"]=state();audit["afterList"]=list->rowCount();
+    if(ann)audit["notesAfter"]=ann->count();
+    restore(start);settle(120);
+    const auto empty=snapshot(QString(),0,-1,-1);
+    auto emptySession=empty;emptySession["playlist"]=QJsonObject{{"shots",QJsonArray{}}};
+    audit["emptyOK"]=restore(emptySession);settle(120);
+    audit["emptyState"]=state();audit["emptyRows"]=list->rowCount();
+    audit["emptyPlayer"]=playback->isValid();
+    audit["emptySaved"]=session.save(QDir(evidence).filePath("roundtrip-empty.cgsession"));
+    restore(start);settle(140);
+    audit["pendingAccepted"]=write(start)&&session.loadRecovery();
+    audit["wasPending"]=session.isRestoring();list->setStatusColor(0,Qt::green);
+    audit["edited"]=list->statusColorAt(0).name();waitFor([&]{return !session.isRestoring();});
+    audit["afterEdit"]=list->statusColorAt(0).name();
+    const QString autoPath=QDir(evidence).filePath("auto.cgsession");
+    session.save(autoPath);list->setStatusColor(0,Qt::blue);
+    audit["beforeAuto"] = session.hasUnsavedChanges();
+    session.enableAutoSave(100);
+    settle(450);
+    session.disableAutoSave();
+    const auto recoveredShots = readJson(session.recoveryPath())["playlist"].toObject()["shots"].toArray();
+    add("Disabled autosave has committed the last pending edit",
+        !recoveredShots.isEmpty() && recoveredShots.first().toObject()["status_color"].toString() == "#ff0000ff");
+    audit["afterAuto"]=session.hasUnsavedChanges();
+    audit["autoFileColor"]=readJson(autoPath)["playlist"].toObject()["shots"].toArray().at(0).toObject()["status_color"];
+    auto outside=snapshot(mediaPath,999999,888888,999999);
+    audit["outsideBefore"]=state();audit["outsideAccepted"]=restore(outside);settle(160);audit["outsideAfter"]=state();
+    AnnotationItem x;x.color=QColor(1,2,3,32);x.points.append(QPointF(10,10));
+    const QString json=QDir(evidence).filePath("review.json");
+    audit["export"]=ReviewExport::exportJson({x},json);
+    audit["color"]=readJson(json)["annotations"].toArray().at(0).toObject()["color"];
+    const QString alt=QDir(evidence).filePath("copy.mov");
+    QFile::copy(mediaPath,alt);ShotItem protectedMedia=clip;protectedMedia.path=alt;list->addShot(protectedMedia);
+    audit["beforeSize"]=double(QFileInfo(alt).size());audit["saveOverMedia"]=session.save(alt);audit["afterSize"]=double(QFileInfo(alt).size());
+    audit["background"]=qApp->property("cgplay.automationBackground").toBool();
+    const auto before = audit["before"].toObject();
+    const auto after = audit["after"].toObject();
+    add("Failed color preflight preserves source, frame, range and notes",
+        before["path"] == after["path"] && before["frame"] == after["frame"] &&
+        before["in"] == after["in"] && before["out"] == after["out"] &&
+        audit["notesBefore"].toInt() == 1 && audit["notesAfter"].toInt() == 1, audit);
+    add("Empty restore closes media and saves empty path",
+        audit["emptyOK"].toBool() && !audit["emptyPlayer"].toBool() && audit["emptyRows"].toInt() == 0 &&
+        audit["emptySaved"].toBool() && readJson(QDir(evidence).filePath("roundtrip-empty.cgsession"))["media"].toObject()["current_path"].toString().isEmpty());
+    add("User edit supersedes pending restore", audit["wasPending"].toBool() &&
+        audit["afterEdit"].toString() == "#00ff00");
+    add("Automatic snapshot does not overwrite saved project",
+        audit["beforeAuto"].toBool() && audit["afterAuto"].toBool() && audit["autoFileColor"].toString() == "#ff00ff00");
+    add("Out of range session rejected before switching",
+        audit["outsideAfter"].toObject()["failed"].toInt() == audit["outsideBefore"].toObject()["failed"].toInt() + 1 &&
+        audit["outsideAfter"].toObject()["frame"] == audit["outsideBefore"].toObject()["frame"]);
+    add("Export preserves annotation alpha",audit["export"].toBool() && audit["color"].toString()=="#20010203");
+    add("Session cannot overwrite playlist source", !audit["saveOverMedia"].toBool() &&
+        audit["beforeSize"].toDouble()>0 && audit["beforeSize"]==audit["afterSize"]);
+    session.newSession();
+    add("New session releases active player", !playback->isValid() && list->rowCount()==0);
     return results;
 }
 } // namespace cgplay

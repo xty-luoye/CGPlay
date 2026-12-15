@@ -352,6 +352,8 @@ private:
     void _saveState();
     void _autoLoadReview();
     void _onAnnotationModeToggled(bool active);
+    bool _confirmSessionChange();
+    friend class SessionManager;
     void _closeCurrentMedia();
     void _selectCompareB(const QString& path);
     void _resetMediaSession(const QString& path, const QString& fingerprint);
@@ -397,11 +399,11 @@ private:
         const QString& reason = {},
         double preferredStartSeconds = -1.0);
     void _scheduleHighQualityVisualContinuation();
-    QJsonObject _translationPlaybackStrategyDiagnostics(bool explicitlyRequested = false) const;
+    QJsonObject _translationPlaybackStrategyDiagnostics(bool explicitlyRequested = false, bool frameRefresh = false) const;
     QJsonObject _translationGuardReportDiagnostics(
         const QJsonObject& serviceDiagnostics = {},
         const QJsonObject& playbackSampling = {}) const;
-    void _publishTranslationPlaybackStrategyDiagnostics(bool explicitlyRequested = false) const;
+    void _publishTranslationPlaybackStrategyDiagnostics(bool explicitlyRequested = false, const QJsonObject& existing = {}) const;
     void _setupGeneratedSubtitleOverlay();
     void _queueGeneratedSubtitleOverlayLayout();
     void _layoutGeneratedSubtitleOverlay();

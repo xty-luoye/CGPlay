@@ -131,8 +131,10 @@ void MainWindow::_openFile(const QString& path, const MediaOpenProbe* prepared,
     double sequenceFpsOverride = 0.0;
     if (isSequenceLikeStill && _p->playlist && _p->playlist->model()) {
         auto* playlistModel = _p->playlist->model();
+        if (auto* session = dynamic_cast<SessionManager*>(_p->sessionMgr); session && session->isRestoring())
+            sequenceFpsOverride = session->restoreFps(path);
         if (fromPlaylist) sequenceFpsOverride = playlistModel->shotAt(playlistItem.row()).fps;
-        for (int i = 0; !fromPlaylist && i < playlistModel->shotCount(); ++i) {
+        for (int i = 0; !fromPlaylist && sequenceFpsOverride <= 0 && i < playlistModel->shotCount(); ++i) {
             const auto& shot = playlistModel->shotAt(i);
             if (shot.path == path && shot.fps > 0.0) {
                 sequenceFpsOverride = shot.fps;
@@ -152,7 +154,9 @@ void MainWindow::_openFile(const QString& path, const MediaOpenProbe* prepared,
     const auto probe = prepared ? *prepared : _startMediaProbe(this, path, sequenceFpsOverride);
     auto* job = probe.job;
     _p->mediaProbeJob = job;
-    const auto finish = [this, job, path, sequenceFpsOverride, generation, mediaInfo = probe.info,
+    auto* session = dynamic_cast<SessionManager*>(_p->sessionMgr);
+    const bool restoring = session && session->isRestoring();
+    const auto finish = [this, job, path, restoring, sequenceFpsOverride, generation, mediaInfo = probe.info,
                          playlistItem, fromPlaylist](const JobOutcome& outcome) {
         job->deleteLater();
         if (_p->mediaProbeJob == job) {
@@ -178,6 +182,24 @@ void MainWindow::_openFile(const QString& path, const MediaOpenProbe* prepared,
             _p->pendingComparePath.clear();
             Q_EMIT mediaOpenFailed(path, mediaInfo->error);
             return;
+        }
+        const int frames = mediaInfo->effectiveFrameCount();
+        if (restoring) {
+            auto* session = dynamic_cast<SessionManager*>(_p->sessionMgr);
+            if (!session || !session->isRestoring() ||
+                !session->acceptsMediaRange(mediaInfo->hasRealFrameCount || mediaInfo->isSequence ? frames : 0)) return;
+        }
+        if (fromPlaylist && playlistItem.isValid()) {
+            const auto& item = _p->playlist->model()->shotAt(playlistItem.row());
+            const double offset = item.otioSequence ? mediaInfo->firstFrame : 0;
+            const double scale = item.fps > 0 && mediaInfo->fps > 0 ? mediaInfo->fps / item.fps : 1.;
+            if (item.otioTrack >= 0 && frames > 0 && (mediaInfo->hasRealFrameCount || mediaInfo->isSequence) &&
+                ((item.firstFrame - offset) * scale >= frames || item.lastFrame < offset)) {
+                const auto reason = tr("剪辑范围超出源素材长度，已保留当前画面。");
+                statusBar()->showMessage(reason, 8000);
+                Q_EMIT mediaOpenFailed(path, reason);
+                return;
+            }
         }
         _openFileWithMediaInfo(path, sequenceFpsOverride, *mediaInfo, playlistItem);
     };
@@ -236,6 +258,7 @@ void MainWindow::_openFileWithMediaInfo(
                         _pausedSeekCache = std::make_unique<PausedHevcSeekCache>(player);
                 }
 #endif
+                if (auto* session = dynamic_cast<SessionManager*>(_p->sessionMgr); session && session->isRestoring()) return;
                 if (_p->playlist && _p->playlist->model()) {
                     auto* playlistModel = _p->playlist->model();
                     int existingIndex = playlistItem.row();
@@ -255,6 +278,18 @@ void MainWindow::_openFileWithMediaInfo(
                     }
                     if (existingIndex >= 0) {
                         playlistModel->setCurrentIndex(existingIndex);
+                        const auto& item = playlistModel->shotAt(existingIndex);
+                        if (fromPlaylist && item.otioTrack >= 0) {
+                            const auto pb = _p->playbackCtrl;
+                            const double offset = item.otioSequence ? mediaInfo.firstFrame : 0;
+                            const double scale = item.fps > 0 && pb->fps() > 0 ? pb->fps() / item.fps : 1.0;
+                            const int last = std::max(0, pb->totalFrames() - 1);
+                            const int first = qRound(std::clamp((item.firstFrame - offset) * scale, 0., double(last)));
+                            const int end = qRound(std::clamp((item.lastFrame - offset + 1.) * scale - 1., double(first), double(last)));
+                            pb->setInPoint(first);
+                            pb->setOutPoint(end);
+                            pb->seekToFrame(first);
+                        }
                     }
                 }
             });
@@ -471,7 +506,15 @@ void MainWindow::_autoLoadReview()
 {
     if (_p->currentPath.isEmpty()) return;
     QString rp = AnnotationStorage::getReviewPath(_p->currentPath);
-    if (!QFileInfo::exists(rp)) return;
+    if (!QFileInfo::exists(rp)) {
+        const QFileInfo media(_p->currentPath);
+        rp = media.absoluteDir().filePath(media.completeBaseName() + ".review.json");
+        if (!QFileInfo::exists(rp)) return;
+        for (const auto& other : media.absoluteDir().entryInfoList(QDir::Files | QDir::Hidden)) {
+            if (!other.completeBaseName().compare(media.completeBaseName(), Qt::CaseInsensitive) &&
+                other != media) return;
+        }
+    }
     auto anns = AnnotationStorage::load(rp);
     if (anns.isEmpty()) return;
     if (auto* annotationService = resolveAnnotationService(_p->annotationService, _annoMgr.get())) {

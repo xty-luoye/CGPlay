@@ -566,8 +566,16 @@ void MainWindow::_updateGeneratedSubtitleForFrame(int frame)
         const double guardFps = _p->playbackCtrl->fps() > 0.0 ? _p->playbackCtrl->fps() : 24.0;
         const double guardDurationSeconds =
             _p->playbackCtrl->totalFrames() > 0 ? _p->playbackCtrl->totalFrames() / guardFps : 0.0;
-        const QString currentFingerprint =
-            SubtitleGenerationService::mediaFingerprint(_p->currentPath, guardDurationSeconds);
+        auto& guard = _p->subtitleSession.state();
+        if (!guard.fingerprintTimer.isValid() || guard.fingerprintTimer.elapsed() >= 1000 ||
+            guard.checkedPath != _p->currentPath || guard.checkedDuration != guardDurationSeconds ||
+            guard.checkedFingerprint != guard.generatedSubtitleMediaFingerprint) {
+            guard.checkedPath = _p->currentPath;
+            guard.checkedDuration = guardDurationSeconds;
+            guard.checkedFingerprint = SubtitleGenerationService::mediaFingerprint(_p->currentPath, guardDurationSeconds);
+            guard.fingerprintTimer.start();
+        }
+        const QString& currentFingerprint = guard.checkedFingerprint;
         if (_p->subtitleSession.state().generatedSubtitleMediaFingerprint != currentFingerprint) {
             qWarning() << "[SubtitleGeneration] Clearing generated subtitle track with stale media fingerprint"
                        << "trackFingerprint=" << _p->subtitleSession.state().generatedSubtitleMediaFingerprint
@@ -600,7 +608,7 @@ void MainWindow::_updateGeneratedSubtitleForFrame(int frame)
     _scheduleHighQualityVisualContinuation();
     const QJsonObject playbackStrategyDiagnostics =
         _translationPlaybackStrategyDiagnostics(
-            _p->translationPlaybackMode == TranslationPlaybackStrategy::highQualityModeId());
+            _p->translationPlaybackMode == TranslationPlaybackStrategy::highQualityModeId(), true);
     const QJsonObject currentMediaHighQuality =
         playbackStrategyDiagnostics.value(QStringLiteral("currentMediaHighQuality")).toObject();
     const bool visualNoTextSuppressQuickAsr =
@@ -715,11 +723,15 @@ void MainWindow::_updateGeneratedSubtitleForFrame(int frame)
         clearGeneratedSubtitleOverlay();
         return;
     }
-    _p->subtitleSession.state().generatedSubtitleCoverageEndSeconds =
-        generatedSubtitleTranslatedMaxEndSeconds(_p->subtitleSession.state().generatedSubtitleCues);
-    const double coverageEndSeconds = _p->subtitleSession.state().generatedSubtitleCoverageEndSeconds;
-    _publishTranslationPlaybackStrategyDiagnostics(
-        _p->translationPlaybackMode == TranslationPlaybackStrategy::highQualityModeId());
+    auto& lookup = _p->subtitleSession.state();
+    const auto& cues = lookup.generatedSubtitleCues;
+    const double coverageEndSeconds = lookup.indexedCoverage();
+    lookup.generatedSubtitleCoverageEndSeconds = coverageEndSeconds;
+    if (!lookup.diagnosticsAge.isValid() || lookup.diagnosticsAge.elapsed() >= 250) {
+        _publishTranslationPlaybackStrategyDiagnostics(
+            _p->translationPlaybackMode == TranslationPlaybackStrategy::highQualityModeId(), playbackStrategyDiagnostics);
+        lookup.diagnosticsAge.start();
+    }
     const bool suppressQuickAsrForVisualTrack =
         visualNoTextSuppressQuickAsr ||
         (visualTrackAuthoritativeAtTime && !highQualityVisualCueAtTime) ||
@@ -746,18 +758,17 @@ void MainWindow::_updateGeneratedSubtitleForFrame(int frame)
         activeCueStartSeconds = std::max(0.0, seconds - 0.02);
         activeCueEndSeconds = seconds + std::max(kGeneratedSubtitleHoldSeconds, 1.0);
     } else {
-        for (const auto& cue : _p->subtitleSession.state().generatedSubtitleCues) {
-            if (generatedSubtitleCueHasDisplayableTranslation(cue) &&
-                seconds + 0.02 >= cue.startSeconds && seconds <= cue.endSeconds + 0.02) {
-                text = cue.translatedText.trimmed();
-                text = repairGeneratedSubtitleMojibake(text);
+        // The first prefix that reaches the playhead is the earliest active
+        // cue, including a long cue overlapping many shorter ones.
+        const auto it = std::lower_bound(lookup.prefixEnds.cbegin(), lookup.prefixEnds.cend(), seconds,
+            [](double end, double time) { return end + 0.02 < time; });
+        if (it != lookup.prefixEnds.cend()) {
+            const auto& cue = cues[lookup.visibleRows.at(it - lookup.prefixEnds.cbegin())];
+            if (seconds + 0.02 >= cue.startSeconds) {
+                text = repairGeneratedSubtitleMojibake(cue.translatedText.trimmed());
                 activeCueStartSeconds = cue.startSeconds;
                 activeCueEndSeconds = cue.endSeconds;
-                break;
-            }
-            if (generatedSubtitleCueHasDisplayableTranslation(cue) &&
-                cue.startSeconds > seconds &&
-                (nextCueStartSeconds < 0.0 || cue.startSeconds < nextCueStartSeconds)) {
+            } else {
                 nextCueStartSeconds = cue.startSeconds;
             }
         }
@@ -850,9 +861,9 @@ void MainWindow::_scheduleGeneratedSubtitleContinuation(double preferredStartSec
     const double currentSeconds = _p->playbackCtrl
         ? std::max(0, _p->playbackCtrl->currentFrame()) / fps
         : 0.0;
-    _p->subtitleSession.state().generatedSubtitleCoverageEndSeconds =
-        generatedSubtitleTranslatedMaxEndSeconds(_p->subtitleSession.state().generatedSubtitleCues);
-    const double coverageEndSeconds = _p->subtitleSession.state().generatedSubtitleCoverageEndSeconds;
+    auto& lookup = _p->subtitleSession.state();
+    const double coverageEndSeconds = lookup.indexedCoverage();
+    lookup.generatedSubtitleCoverageEndSeconds = coverageEndSeconds;
     const double mediaDurationSeconds = _p->playbackCtrl && _p->playbackCtrl->totalFrames() > 0
         ? _p->playbackCtrl->totalFrames() / fps
         : 0.0;

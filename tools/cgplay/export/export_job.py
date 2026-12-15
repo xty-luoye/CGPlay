@@ -146,9 +146,18 @@ def _render_annotations(frame: np.ndarray, fidx: int, annotations: list):
     if font is None: font = ImageFont.load_default()
     for a in fa:
         hc = a.get("color", "#FF8A3D")
-        try: r, g, b = int(hc[1:3], 16), int(hc[3:5], 16), int(hc[5:7], 16)
-        except Exception: r, g, b = 255, 138, 61
-        cr = (r, g, b, 220); fr = (r, g, b, 45)
+        # Qt writes #AARRGGBB. Keep the old default opacity for #RRGGBB.
+        try:
+            if not isinstance(hc, str) or len(hc) not in (7, 9) or not hc.startswith("#"):
+                raise ValueError
+            opacity = int(hc[1:3], 16) if len(hc) == 9 else 220
+            r, g, b = bytes.fromhex(hc[-6:])
+        except ValueError:
+            r, g, b, opacity = 255, 138, 61, 220
+        if not opacity:
+            continue
+        cr = (r, g, b, opacity)
+        fr = (r, g, b, round(45 * opacity / 220))
         pts = a.get("points", [])
         t = _ann_type(a.get("type", 0))
         lw = max(2, ww // 360)
@@ -172,14 +181,14 @@ def _render_annotations(frame: np.ndarray, fidx: int, annotations: list):
                 ex, ey = _pt(pts[1]); rad = int(math.sqrt((ex - cx) ** 2 + (ey - cy) ** 2))
             draw.ellipse([cx - rad, cy - rad, cx + rad, cy + rad], outline=cr, fill=fr, width=lw)
             cross = max(4, ww // 240)
-            draw.line([(cx - cross, cy), (cx + cross, cy)], fill=(max(0, r - 40), max(0, g - 40), max(0, b - 40), 220), width=max(1, lw // 2))
-            draw.line([(cx, cy - cross), (cx, cy + cross)], fill=(max(0, r - 40), max(0, g - 40), max(0, b - 40), 220), width=max(1, lw // 2))
+            draw.line([(cx - cross, cy), (cx + cross, cy)], fill=(max(0, r - 40), max(0, g - 40), max(0, b - 40), opacity), width=max(1, lw // 2))
+            draw.line([(cx, cy - cross), (cx, cy + cross)], fill=(max(0, r - 40), max(0, g - 40), max(0, b - 40), opacity), width=max(1, lw // 2))
         elif t == 3 and len(pts) >= 1:
             x, y = _pt(pts[0]); text = a.get("comment", "") or "T"; pad = max(4, ww // 360)
             bbox = draw.textbbox((0, 0), text, font=font, stroke_width=1)
             tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
-            draw.rectangle([x, y - th - pad * 2, x + tw + pad * 2, y], fill=(r, g, b, 180))
-            draw.text((x + pad, y - th - pad), text, fill=(255, 255, 255, 255), font=font, stroke_width=1, stroke_fill=(0, 0, 0, 160))
+            draw.rectangle([x, y - th - pad * 2, x + tw + pad * 2, y], fill=(r, g, b, round(180 * opacity / 220)))
+            draw.text((x + pad, y - th - pad), text, fill=(255, 255, 255, min(255, round(255 * opacity / 220))), font=font, stroke_width=1, stroke_fill=(0, 0, 0, round(160 * opacity / 220)))
         elif t == 4 and len(pts) >= 2:
             draw.line([_pt(p) for p in pts], fill=cr, width=lw, joint="curve")
         elif t == 5 and len(pts) >= 1:
@@ -190,7 +199,7 @@ def _render_annotations(frame: np.ndarray, fidx: int, annotations: list):
         cmt = a.get("comment", "")
         if cmt and t != 3:
             y = max(0, min(_pt(pts[0])[1] - 24 if pts else 30, hh - 40))
-            draw.text((10, y), f"[{a.get('author','')}] {cmt[:60]}", fill=(255,255,255,220), font=font, stroke_width=2, stroke_fill=(0,0,0,180))
+            draw.text((10, y), f"[{a.get('author','')}] {cmt[:60]}", fill=(255,255,255,opacity), font=font, stroke_width=2, stroke_fill=(0,0,0,round(180 * opacity / 220)))
     if original_dtype == np.float32:
         drawn = np.asarray(overlay).astype(np.float32) / 255.0
         overlay_alpha = drawn[:, :, 3:4]

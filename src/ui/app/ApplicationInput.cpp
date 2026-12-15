@@ -97,12 +97,27 @@ void MainWindow::_saveState()
     }
 }
 
+bool MainWindow::_confirmSessionChange()
+{
+    if (!_p->sessionMgr || !_p->sessionMgr->hasUnsavedChanges() ||
+        qApp->property("cgplay.automationBackground").toBool() || qApp->property("cgplay.benchmarkMode").toBool())
+        return true;
+    if (auto* app = qobject_cast<Application*>(qApp); app && app->isAutomationMode()) return true;
+    const auto choice = QMessageBox::question(this, tr("未保存更改"), tr("保存当前会话的更改吗？"),
+        QMessageBox::Save | QMessageBox::Discard | QMessageBox::Cancel, QMessageBox::Save);
+    return choice == QMessageBox::Discard || (choice == QMessageBox::Save && _p->sessionMgr->save());
+}
+
 void MainWindow::closeEvent(QCloseEvent* event)
 {
     if (_deferCloseForRecording()) { event->ignore(); return; }
     if (_p->subtitleSession.state().subtitleGenerationBusy && RecordingService::hasActiveSessions()) {
         if (statusBar()) statusBar()->showMessage(
             QStringLiteral("其他窗口仍在录屏或保存录像，请先停止并保存后再退出。"), 6000);
+        event->ignore();
+        return;
+    }
+    if (!_p->subtitleSession.state().subtitleGenerationBusy && !_confirmSessionChange()) {
         event->ignore();
         return;
     }
@@ -126,6 +141,7 @@ void MainWindow::closeEvent(QCloseEvent* event)
     // Close the active media while the main window and its services are
     // still alive.  This releases tlRender and cancels timeline thumbnails
     // even when another window or a background task keeps the process alive.
+    if (_p->sessionMgr) _p->sessionMgr->clearRecovery();
     _closeCurrentMedia();
     if (_p->fullscreen) _p->fullscreen->shutdown();
     _saveState();

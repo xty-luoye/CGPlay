@@ -4,6 +4,7 @@
 
 #include <QString>
 #include <memory>
+#include <functional>
 #include <vector>
 
 namespace cgplay {
@@ -18,6 +19,8 @@ public:
 
     /// Load an OTIO JSON file and return list of ShotItems (per Track/Clip)
     std::vector<ShotItem> importFile(const QString& otioPath);
+
+    static void importAsync(const QString& path, PlaylistModel* model, std::function<void(bool)> done);
 
     /// Import into an existing PlaylistModel (clears existing)
     bool importToModel(const QString& otioPath, PlaylistModel* model);

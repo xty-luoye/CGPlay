@@ -1,3 +1,4 @@
+import os
 import pathlib
 import unittest
 
@@ -25,18 +26,18 @@ class VpFamilyPlaybackContracts(unittest.TestCase):
         option_index = source.index(
             'tlOpts.ioOptions["FFmpeg/YUVToRGB"] = "1";', hint_guard_index
         )
-        timeline_index = source.index("auto timeline = tl::Timeline::create")
+        timeline_index = source.index("timeline = tl::Timeline::create", source.index("if (hintedVpFamily)"))
         self.assertLess(hint_guard_index, option_index)
         self.assertLess(option_index, timeline_index)
 
     def test_rgb_fallback_is_guarded_and_does_not_retry_hinted_vp(self) -> None:
         source = self.source()
-        timeline_index = source.index("auto timeline = tl::Timeline::create")
+        timeline_index = source.index("timeline = tl::Timeline::create", source.index("if (hintedVpFamily)"))
         fallback_guard_index = source.index("if (vpFamily && !hintedVpFamily)")
         fallback_timeline_index = source.index(
             "timeline = tl::Timeline::create", fallback_guard_index
         )
-        player_index = source.index("auto player = tl::Player::create", fallback_guard_index)
+        player_index = source.index("player = tl::Player::create", fallback_guard_index)
         self.assertGreater(fallback_guard_index, timeline_index)
         self.assertGreater(fallback_timeline_index, fallback_guard_index)
         self.assertLess(fallback_timeline_index, player_index)
@@ -47,7 +48,10 @@ class VpFamilyPlaybackContracts(unittest.TestCase):
             self.assertIn(f"AV_CODEC_ID_{codec}", patch)
         self.assertIn("FF_THREAD_SLICE", patch)
 
-        tlrender_source = ROOT.parent / "CGV/tlRender-main/lib/tlRender/IO/FFmpegReadVideo.cpp"
+        # This contract belongs to the legacy slice-threading patch, not the
+        # newer engine's codec capability policy.
+        legacy = pathlib.Path(os.environ.get("CGPLAY_LEGACY_TLRENDER_SOURCE", ROOT.parent / "CGV/tlRender-main"))
+        tlrender_source = legacy / "lib/tlRender/IO/FFmpegReadVideo.cpp"
         if not tlrender_source.exists():
             self.skipTest("tlRender source checkout is not available")
         source = tlrender_source.read_text(encoding="utf-8")

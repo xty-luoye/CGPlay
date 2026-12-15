@@ -9,6 +9,7 @@
 #include <QString>
 #include <QStringList>
 #include <memory>
+#include <functional>
 
 // TlViewport.h unconditionally includes the real
 // <tlRender/Timeline/ColorOptions.h>.  We must use the same type to
@@ -58,6 +59,7 @@ public:
     void loadBuiltinConfig(const QString& name = "ACES");
     void loadAces12Config();
     // Validate the complete candidate before changing any live color state.
+    std::function<void()> prepareConfiguration(const PreviewTransformSettings&, QString* error);
     bool applyConfiguration(const PreviewTransformSettings& settings, QString* error = nullptr);
     QString currentConfigPath() const;
     PreviewTransformSettings previewTransformSettings() const;

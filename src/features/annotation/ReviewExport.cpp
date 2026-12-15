@@ -320,7 +320,7 @@ bool ReviewExport::exportJson(const QVector<AnnotationItem>& annotations,
         obj["id"]           = ann.id;
         obj["frame"]        = ann.frame;
         obj["type"]         = annotationTypeString(ann.type);
-        obj["color"]        = ann.color.name();
+        obj["color"]        = ann.color.name(QColor::HexArgb);
         obj["author"]       = ann.author;
         obj["created_time"] = ann.createdTime;
         obj["comment"]      = ann.comment;
@@ -501,7 +501,7 @@ bool ReviewExport::exportHtml(const QVector<AnnotationItem>& annotations,
 
             html += "<div class=\"ann-item\">\n";
             html += "<div class=\"ann-meta\">\n";
-            html += "<span class=\"ann-color\" style=\"background:" + a.color.name() + "\"></span>";
+            html += "<span class=\"ann-color\" style=\"background:" + a.color.name(QColor::HexRgb) + QString::number(a.color.alpha(), 16).rightJustified(2, QChar('0')) + "\"></span>";
             html += "<b>" + annotationTypeString(a.type) + "</b><br>\n";
             html += "<span class=\"ann-type\">" + a.createdTime.toHtmlEscaped() + "</span><br>\n";
             html += "<span class=\"ann-status status-" + statusCls + "\">" +
@@ -554,6 +554,7 @@ QString ReviewExport::_ffmpegDir()
 
 QString ReviewExport::locateFfmpeg()
 {
+    if (!QCoreApplication::instance() || QCoreApplication::closingDown()) return {};
     const QString componentPath =
         ComponentManager::instance().componentExecutablePath(QStringLiteral("ffmpeg"), QStringLiteral("ffmpeg.exe"));
     if (!componentPath.isEmpty()) return componentPath;
@@ -862,7 +863,7 @@ static bool _ffmpegSentinelExists()
 static void _writeFfmpegSentinel()
 {
     QFile f(QCoreApplication::applicationDirPath() + "/.ffmpeg_ok");
-    f.open(QIODevice::WriteOnly | QIODevice::Truncate);
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) return;
     // Write a simple version stamp so the file isn't empty
     f.write("1");
     f.close();
@@ -1229,7 +1230,7 @@ bool ReviewExport::exportVideoAnnotated(const QVector<AnnotationItem>& annotatio
             }
             QJsonObject o;
             o["frame"] = a.frame; o["type"] = (int)a.type;
-            o["color"] = a.color.name(); o["author"] = a.author; o["comment"] = a.comment;
+            o["color"] = a.color.name(QColor::HexArgb); o["author"] = a.author; o["comment"] = a.comment;
             QJsonArray pts;
             for (const auto& pt : a.points) { QJsonObject p; p["x"]=pt.x(); p["y"]=pt.y(); pts.append(p); }
             o["points"] = pts; arr.append(o);

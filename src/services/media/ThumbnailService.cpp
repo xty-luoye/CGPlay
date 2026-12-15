@@ -140,7 +140,7 @@ QJsonObject thumbnailVideoStream(const QString& path, JobContext* job)
     }
 
     QProcess probe;
-    probe.setProcessChannelMode(QProcess::MergedChannels);
+    probe.setProcessChannelMode(QProcess::SeparateChannels);
     probe.start(ffprobe, {
         QStringLiteral("-v"), QStringLiteral("error"),
         QStringLiteral("-select_streams"), QStringLiteral("v"),

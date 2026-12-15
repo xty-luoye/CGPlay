@@ -3,6 +3,7 @@
 // Exports PlaylistModel to OTIO JSON file
 
 #include <QString>
+#include <functional>
 #include <memory>
 #include <vector>
 
@@ -25,6 +26,7 @@ public:
                            const std::vector<ShotItem>& shots,
                            const QString& timelineName = QString());
 
+    static void exportAsync(const QString&, PlaylistModel*, std::function<void(QString)>);
     QString errorString() const { return _errorString; }
 
 private:

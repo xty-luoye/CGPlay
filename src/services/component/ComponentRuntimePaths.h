@@ -63,7 +63,8 @@ inline ComponentRuntimePaths captureComponentRuntimePaths()
     const QJsonObject roots = ComponentManager::instance().runtimeRootsSnapshot();
     ComponentRuntimePaths result;
     result.captured = true;
-    const QString appDir = QCoreApplication::applicationDirPath();
+    const QString appDir = QCoreApplication::instance() && !QCoreApplication::closingDown()
+        ? QCoreApplication::applicationDirPath() : QString{};
     const QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
     for (const QString& key : {QStringLiteral("CGPLAY_PYTHON_EXE"), QStringLiteral("SUBTITLE_ONLINE_PYTHON"),
                               QStringLiteral("SUBTITLE_OCR_PYTHON"), QStringLiteral("SUBTITLE_LONG_ASR_PYTHON")}) {

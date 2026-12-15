@@ -382,7 +382,8 @@ QJsonObject ComponentManager::manifestDocument() const
 
 QString ComponentManager::appRootPath()
 {
-    return QCoreApplication::applicationDirPath();
+    return QCoreApplication::instance() && !QCoreApplication::closingDown()
+        ? QCoreApplication::applicationDirPath() : QString{};
 }
 
 QString ComponentManager::componentsRootPath()

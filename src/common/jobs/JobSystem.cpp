@@ -94,7 +94,8 @@ ProcessOutcome JobContext::waitForProcess(
             }
             result.state = isCancellationRequested() ? JobState::Canceled : JobState::TimedOut;
             result.standardOutput = process.readAllStandardOutput();
-            result.standardError = process.readAllStandardError();
+            if (process.processChannelMode() != QProcess::MergedChannels)
+                result.standardError = process.readAllStandardError();
             return result;
         }
         process.waitForFinished(pollMs);
@@ -102,7 +103,8 @@ ProcessOutcome JobContext::waitForProcess(
 
     result.exitCode = process.exitCode();
     result.standardOutput = process.readAllStandardOutput();
-    result.standardError = process.readAllStandardError();
+    if (process.processChannelMode() != QProcess::MergedChannels)
+        result.standardError = process.readAllStandardError();
     if (process.error() == QProcess::FailedToStart) {
         result.exitCode = -1;
         if (result.standardError.isEmpty()) {

@@ -2,6 +2,9 @@
 
 #include "services/ai/SubtitleGenerationService.h"
 #include <QFutureWatcher>
+#include "services/component/ComponentRuntimePaths.h"
+#include "services/ai/TranslationEnhancementScheduler.h"
+#include <QElapsedTimer>
 #include <QJsonObject>
 #include <QPointer>
 #include <atomic>
@@ -28,6 +31,17 @@ public:
         bool subtitleContinuationAfterRefinementPending = false;
         double subtitleContinuationAfterRefinementStartSeconds = -1.0;
         QVector<GeneratedSubtitleCue> generatedSubtitleCues;
+        QVector<GeneratedSubtitleCue> indexedCues;
+        double indexedCoverage();
+        int lowConfidenceCount = 0;
+        QVector<int> visibleRows;
+        QVector<double> prefixEnds;
+        ComponentRuntimePaths runtime;
+        QElapsedTimer runtimeAge, diagnosticsAge, decisionAge;
+        TranslationEnhancementScheduleRequest decisionInputs;
+        QElapsedTimer fingerprintTimer;
+        QString checkedPath, checkedFingerprint;
+        double checkedDuration = -1;
         QString generatedSubtitlePath;
         QString generatedSubtitleMediaFingerprint;
         // Signature of the media-local partial VTT last merged into the

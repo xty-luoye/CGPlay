@@ -9,7 +9,12 @@ if not exist "%ROOT%\build_win_full\CMakeCache.txt" (
   exit /b 1
 )
 
+powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%\tools\verify_playback_engine.ps1" -BuildDir "%ROOT%\build_win_full"
+if errorlevel 1 exit /b %errorlevel%
+for /f "tokens=1,* delims==" %%A in ('findstr /B "TLRENDER_SOURCE_DIR:" "%ROOT%\build_win_full\CMakeCache.txt"') do set "TLRENDER_SOURCE_DIR=%%B"
 powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%\tools\apply_tlrender_patches.ps1"
+if errorlevel 1 exit /b %errorlevel%
+powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%\tools\verify_playback_engine.ps1" -BuildDir "%ROOT%\build_win_full" -Rebuild
 if errorlevel 1 exit /b %errorlevel%
 
 cmake -S "%ROOT%" -B "%ROOT%\build_win_full" -DCGPLAY_REQUIRE_RUNTIME=ON

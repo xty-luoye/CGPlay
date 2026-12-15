@@ -374,6 +374,39 @@ double generatedSubtitleTranslatedMaxEndSeconds(const QVector<GeneratedSubtitleC
     return maxEnd;
 }
 
+double SubtitleSessionController::State::indexedCoverage()
+{
+    auto& lookup = *this;
+    const auto& cues = generatedSubtitleCues;
+    // Keep a shared snapshot so subsequent writes detach, even for same-size edits.
+    if (lookup.indexedCues.constData() != cues.constData() || lookup.indexedCues.size() != cues.size()) {
+        lookup.indexedCues = cues;
+        lowConfidenceCount = std::count_if(cues.cbegin(), cues.cend(), [](const GeneratedSubtitleCue& cue) {
+            const QString reason = cue.qualityReason.toLower();
+            return cue.lowConfidence ||
+                reason.contains(QStringLiteral("english")) ||
+                reason.contains(QStringLiteral("latin")) ||
+                reason.contains(QStringLiteral("filler")) ||
+                reason.contains(QStringLiteral("drift")) ||
+                reason.contains(QStringLiteral("source-mismatch"));
+        });
+
+        lookup.visibleRows.clear();
+        lookup.prefixEnds.clear();
+        for (int i = 0; i < cues.size(); ++i)
+            if (generatedSubtitleCueHasDisplayableTranslation(cues[i])) lookup.visibleRows.append(i);
+        const auto earlier = [&cues](int a, int b) { return cues[a].startSeconds < cues[b].startSeconds; };
+        if (!std::is_sorted(lookup.visibleRows.cbegin(), lookup.visibleRows.cend(), earlier))
+            std::stable_sort(lookup.visibleRows.begin(), lookup.visibleRows.end(), earlier);
+        double end = 0;
+        for (int i : std::as_const(lookup.visibleRows)) {
+            end = std::max(end, cues[i].endSeconds);
+            lookup.prefixEnds.append(end);
+        }
+    }
+    return lookup.prefixEnds.isEmpty() ? 0.0 : lookup.prefixEnds.constLast();
+}
+
 int generatedSubtitleMojibakeScore(const QString& text)
 {
     int score = text.count(QChar(0xFFFD)) * 5;
@@ -1173,8 +1206,7 @@ TranslationEnhancementScheduleRequest MainWindow::_buildTranslationEnhancementRe
 {
     const QString modeId = TranslationPlaybackStrategy::normalizeModeId(_p->translationPlaybackMode);
     const double currentSeconds = generatedSubtitleCurrentSeconds(_p->playbackCtrl.get());
-    const double quickCoverageEndSeconds =
-        generatedSubtitleTranslatedMaxEndSeconds(_p->subtitleSession.state().generatedSubtitleCues);
+    const double quickCoverageEndSeconds = _p->subtitleSession.state().indexedCoverage();
     const bool playbackAlreadyRunning =
         _p->playbackCtrl && _p->playbackCtrl->playbackState() != 0;
     const QString quickTranslatedVttPath = _p->currentPath.trimmed().isEmpty()
@@ -1182,7 +1214,14 @@ TranslationEnhancementScheduleRequest MainWindow::_buildTranslationEnhancementRe
         : SubtitleGenerationService::defaultTranslatedVttPath(_p->currentPath, QStringLiteral("zh-Hans"));
 
     TranslationEnhancementScheduleRequest schedulerRequest;
-    schedulerRequest.runtime = captureComponentRuntimePaths();
+    auto& subtitle = _p->subtitleSession.state();
+    // Worker launches always capture the latest component selection. The
+    // frame path only needs a snapshot for strategy decisions.
+    if (executeWorkers || !subtitle.runtimeAge.isValid() || subtitle.runtimeAge.elapsed() >= 5000) {
+        subtitle.runtime = captureComponentRuntimePaths();
+        subtitle.runtimeAge.start();
+    }
+    schedulerRequest.runtime = subtitle.runtime;
     schedulerRequest.playbackMode = modeId;
     schedulerRequest.mediaPath = _p->currentPath;
     schedulerRequest.quickTranslatedVttPath = quickTranslatedVttPath;
@@ -1247,15 +1286,7 @@ TranslationEnhancementScheduleRequest MainWindow::_buildTranslationEnhancementRe
         : kHighQualityPrePlaybackTargetSeconds;
     schedulerRequest.quickCueCount = _p->subtitleSession.state().generatedSubtitleCues.size();
     schedulerRequest.lowConfidenceQuickCueCount =
-        std::count_if(_p->subtitleSession.state().generatedSubtitleCues.cbegin(), _p->subtitleSession.state().generatedSubtitleCues.cend(), [](const GeneratedSubtitleCue& cue) {
-            const QString reason = cue.qualityReason.toLower();
-            return cue.lowConfidence ||
-                reason.contains(QStringLiteral("english")) ||
-                reason.contains(QStringLiteral("latin")) ||
-                reason.contains(QStringLiteral("filler")) ||
-                reason.contains(QStringLiteral("drift")) ||
-                reason.contains(QStringLiteral("source-mismatch"));
-        });
+        _p->subtitleSession.state().lowConfidenceCount;
     schedulerRequest.lowConfidenceQuickCueRatio =
         _p->subtitleSession.state().generatedSubtitleCues.isEmpty()
         ? 0.0
@@ -1938,7 +1969,7 @@ void MainWindow::_startCurrentMediaHighQualityEnhancement(
     _publishTranslationPlaybackStrategyDiagnostics(true);
 }
 
-QJsonObject MainWindow::_translationPlaybackStrategyDiagnostics(bool explicitlyRequested) const
+QJsonObject MainWindow::_translationPlaybackStrategyDiagnostics(bool explicitlyRequested, bool frameRefresh) const
 {
     TranslationPlaybackStrategy strategy;
     TranslationEnhancementScheduler enhancementScheduler;
@@ -1950,8 +1981,7 @@ QJsonObject MainWindow::_translationPlaybackStrategyDiagnostics(bool explicitlyR
         ? QStringLiteral("disabled-in-quick-playback")
         : _p->subtitleSession.state().generatedSubtitleEnhancedRejectedReason;
     const double currentSeconds = generatedSubtitleCurrentSeconds(_p->playbackCtrl.get());
-    const double quickCoverageEndSeconds =
-        generatedSubtitleTranslatedMaxEndSeconds(_p->subtitleSession.state().generatedSubtitleCues);
+    const double quickCoverageEndSeconds = _p->subtitleSession.state().indexedCoverage();
     const bool hasEnhancement =
         _p->subtitleSession.state().generatedSubtitleRefinedMerged || _p->subtitleSession.state().generatedSubtitleEnhancedMerged;
     const double enhancedCoverageEndSeconds = hasEnhancement ? quickCoverageEndSeconds : 0.0;
@@ -1964,8 +1994,25 @@ QJsonObject MainWindow::_translationPlaybackStrategyDiagnostics(bool explicitlyR
         enhancedCoverageEndSeconds,
         playbackAlreadyRunning,
         explicitlyRequested);
-    const QJsonObject enhancementSchedulerDiagnostics =
-        enhancementScheduler.evaluate(_buildTranslationEnhancementRequest(explicitlyRequested, false, true));
+    // The dry-run scheduler consumes current time on every frame. Reuse
+    // only its configuration, never a decision made at a previous playhead.
+    auto& state = _p->subtitleSession.state();
+    auto& cached = state.decisionInputs;
+    if (!frameRefresh || !state.decisionAge.isValid() || state.decisionAge.elapsed() >= 1000 ||
+        cached.playbackMode != modeId || cached.manualRequested != explicitlyRequested ||
+        cached.mediaPath != _p->currentPath || cached.quickCoverageEndSeconds != quickCoverageEndSeconds ||
+        cached.quickCueCount != state.generatedSubtitleCues.size() ||
+        cached.lowConfidenceQuickCueCount != state.lowConfidenceCount ||
+        cached.highQualityWaitActive != state.translationPrePlaybackWaitActive) {
+        cached = _buildTranslationEnhancementRequest(explicitlyRequested, false, true);
+        state.decisionAge.start();
+    }
+    auto request = cached;
+    request.currentSeconds = currentSeconds;
+    request.playbackAlreadyRunning = playbackAlreadyRunning;
+    request.quickGenerationBusy = state.subtitleGenerationBusy;
+    request.continuationScheduled = state.subtitleContinuationScheduled;
+    const QJsonObject enhancementSchedulerDiagnostics = enhancementScheduler.evaluate(request);
     const bool lastHqResultMatchesCurrent =
         !_p->subtitleSession.state().highQualityEnhancementLastDiagnostics.isEmpty() &&
         QFileInfo(_p->subtitleSession.state().highQualityEnhancementMediaPath).absoluteFilePath() ==
@@ -2188,12 +2235,12 @@ QJsonObject MainWindow::_translationGuardReportDiagnostics(
     return report;
 }
 
-void MainWindow::_publishTranslationPlaybackStrategyDiagnostics(bool explicitlyRequested) const
+void MainWindow::_publishTranslationPlaybackStrategyDiagnostics(bool explicitlyRequested, const QJsonObject& existing) const
 {
     if (!qApp) {
         return;
     }
-    const QJsonObject diagnostics = _translationPlaybackStrategyDiagnostics(explicitlyRequested);
+    const QJsonObject diagnostics = existing.isEmpty() ? _translationPlaybackStrategyDiagnostics(explicitlyRequested) : existing;
     qApp->setProperty("cgplay.translationPlaybackMode", diagnostics.value(QStringLiteral("mode")).toString());
     qApp->setProperty(
         "cgplay.translationPlaybackStrategy",

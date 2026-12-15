@@ -4,6 +4,7 @@
 
 #include <QAbstractListModel>
 #include <QHash>
+#include <QJsonObject>
 #include <QSet>
 #include <QString>
 #include <QIcon>
@@ -33,6 +34,9 @@ struct ShotItem
 
     // OTIO metadata
     double  fps        = 24.0;
+    int otioTrack = -1;
+    QJsonObject otioTimeline, otioStack, otioTrackData, otioClip;
+    bool otioSequence = false;
     QString trackKind  = "Video";   // "Video" / "Audio"
     QString trackName;              // Original track name from OTIO
 
@@ -87,6 +91,7 @@ public:
     void addPath(const QString& path, const MediaInfo& mediaInfo, double fpsOverride = 0.0);
     void updateMetadata(int row, const MediaInfo& mediaInfo, double fpsOverride = 0.0);
     void addPaths(const QStringList& paths);
+    bool replaceShots(std::vector<ShotItem> shots);
     void addShot(ShotItem shot);       // Direct shot insertion (for OTIO import)
     void removeShotAt(int index);
     void removeShots(QList<int> rows);
@@ -105,6 +110,7 @@ public:
 
     // ── v1.4 Session 序列化 ────────────────────────────────────────────
     QJsonObject toJson() const;
+    static bool validJson(const QJsonObject& root);
     void        fromJson(const QJsonObject& obj);
     int         shotCount() const { return static_cast<int>(_shots.size()); }
 
@@ -131,11 +137,16 @@ private:
     static QString  _detectFormat(const QString& path);
     static QString  _displayName(const QString& path);
 
+    QList<int> _rowsForPath(const QString& path);
+    QHash<QString, QList<int>> _pathRows;
+    bool _indexDirty = true;
     std::vector<ShotItem> _shots;
     int                   _currentIndex = -1;
     OcioManager::PreviewTransformSettings _previewSettings;
     QVector<QPointer<JobHandle>> _thumbnailJobs;
     QQueue<QString> _thumbnailQueue;
+    bool _thumbnailRetryPending = false;
+    QSet<QString> _queuedThumbnails;
     quint64 _thumbnailGeneration = 0;
     QQueue<MetadataRequest> _metadataQueue;
     QHash<QPair<QString, double>, quint64> _queuedMetadataTokens;

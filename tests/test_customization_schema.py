@@ -48,7 +48,7 @@ class CustomizationSchemaTests(unittest.TestCase):
             "name": "截图并批注",
             "icon": "camera-plus",
             "group": "自定义按键",
-            "commands": ["codex.captureFrame", "annotation.create"],
+            "commands": ["view.captureFrame", "annotation.create"],
         }
         self.assertRegex(button["id"], r"^[a-z0-9_.-]+$")
         self.assertGreaterEqual(len(button["commands"]), 1)
@@ -95,7 +95,9 @@ class CustomizationSchemaTests(unittest.TestCase):
         self.assertIn('qApp->setProperty("cgplay.appearanceRefreshPending", true)', source)
         self.assertIn("previewAppearanceValue", source)
         self.assertNotIn("for (QWidget* widget : findChildren<QWidget*>())", source)
-        self.assertIn("_captureUiMode || _dumpRuntimeMode", runtime)
+        modes = runtime.split("bool Application::_hasAutomationTask() const", 1)[1].split("}", 1)[0]
+        self.assertIn("_captureUiMode", modes)
+        self.assertIn("_dumpRuntimeMode", modes)
 
     def test_background_image_is_owned_by_shell_not_video_surface(self):
         source = APPLICATION_CPP.read_text(encoding="utf-8")
@@ -180,8 +182,8 @@ class CustomizationSchemaTests(unittest.TestCase):
     def test_all_customization_commands_are_registered(self):
         source = APPLICATION_CPP.read_text(encoding="utf-8")
         for command in (
-            "annotation.create", "annotation.delete", "codex.captureFrame",
-            "codex.browserSnapshot", "export.render", "workspace.save",
+            "annotation.create", "annotation.delete", "view.captureFrame",
+            "export.render", "workspace.save",
             "workspace.reset", "playback.setSpeed", "playback.loop",
             "translation.mode",
         ):
@@ -270,13 +272,9 @@ class CustomizationSchemaTests(unittest.TestCase):
         self.assertIn('popupPalette.setColor(QPalette::HighlightedText', source)
         self.assertNotIn('"QToolButton{border:1px solid transparent;border-radius:6px;color:%7;', source)
 
-    def test_codex_default_dock_matches_released_layout(self):
-        runtime = (ROOT / "src" / "ui" / "app" / "ApplicationRuntime.cpp").read_text(encoding="utf-8")
-        self.assertIn("codexDock->setMinimumWidth(460)", runtime)
-        self.assertIn("codexDock->setMaximumWidth(520)", runtime)
-        self.assertIn("codexDock->setBaseSize(460, 0)", runtime)
-        self.assertIn("resizeDocks({codexDock}, {460}", runtime)
-        self.assertNotIn("codexDock->setMaximumWidth(340)", runtime)
+    def test_player_has_no_codex_dock(self):
+        runtime = (ROOT / 'src/ui/app/ApplicationRuntime.cpp').read_text(encoding='utf-8')
+        self.assertNotIn('codexDock', runtime)
 
     def test_volume_control_uses_click_popup_slider(self):
         playback = (ROOT / "src" / "ui" / "app" / "PlaybackBar.cpp").read_text(encoding="utf-8")
@@ -327,7 +325,8 @@ class CustomizationSchemaTests(unittest.TestCase):
         app = APPLICATION_CPP.read_text(encoding="utf-8")
         update = (ROOT / "src" / "ui" / "app" / "UpdateService.cpp").read_text(encoding="utf-8")
         self.assertIn('_checkForUpdates(interactive, false)', app)
-        self.assertIn('if (refreshRemote)', update)
+        self.assertIn('if (!refreshRemote && !_p->latestUpdateResult.isEmpty())', app)
+        self.assertNotIn('refreshRemoteManifest(', update)
 
     def test_shortcuts_dispatch_through_mutable_command_descriptors(self):
         app = APPLICATION_CPP.read_text(encoding="utf-8")
@@ -407,7 +406,7 @@ class CustomizationSchemaTests(unittest.TestCase):
         self.assertIn('QStringLiteral("themes/assets")', import_body)
         self.assertIn('QStringLiteral("backgroundImage"), QStringLiteral("texturePath")', import_body)
         self.assertIn("source.canonicalFilePath()", import_body)
-        self.assertIn("canonicalSource.startsWith(extractedRoot + QDir::separator()", import_body)
+        self.assertIn("canonicalSource.startsWith(extractedRoot + QLatin1Char('/')", import_body)
         self.assertIn("QSaveFile destinationFile(destination)", import_body)
         self.assertIn("theme.insert(key, destination)", import_body)
 
@@ -479,10 +478,10 @@ class CustomizationSchemaTests(unittest.TestCase):
         self.assertIn("finishSettingsScrollDrag", source)
         self.assertIn("finishSidePanelDrag", source)
 
-    def test_workspace_persists_codex_translation_and_secondary_window(self):
+    def test_workspace_persists_translation_and_secondary_window_without_codex(self):
         source = APPLICATION_CPP.read_text(encoding="utf-8")
-        self.assertIn('panels.insert(QStringLiteral("codex")', source)
-        self.assertIn('workspacePanels.insert(QStringLiteral("codex")', source)
+        self.assertNotIn('panels.insert(QStringLiteral("codex")', source)
+        self.assertNotIn('workspacePanels.insert(QStringLiteral("codex")', source)
         self.assertGreaterEqual(source.count('QStringLiteral("translationEnabled")'), 5)
         self.assertGreaterEqual(source.count('QStringLiteral("secondaryWindow")'), 5)
         self.assertIn("applyWorkspaceExtras(workspace.toJson())", source)

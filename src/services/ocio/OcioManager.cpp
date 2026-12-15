@@ -81,6 +81,14 @@ void OcioManager::loadConfig(const QString& configPath)
 
 bool OcioManager::applyConfiguration(const PreviewTransformSettings& settings, QString* error)
 {
+    auto commit = prepareConfiguration(settings, error);
+    if (!commit) return false;
+    commit();
+    return true;
+}
+
+std::function<void()> OcioManager::prepareConfiguration(const PreviewTransformSettings& settings, QString* error)
+{
     if (error) error->clear();
 #ifdef CGPLAY_OCIO_ENABLED
     try {
@@ -103,31 +111,32 @@ bool OcioManager::applyConfiguration(const PreviewTransformSettings& settings, Q
         // getProcessor may resolve LUT files and fail even for a valid config.
         config->getProcessor(input.toStdString().c_str(), display.toStdString().c_str(),
                              view.toStdString().c_str(), OCIO::TRANSFORM_DIR_FORWARD);
-        const bool enabledChangedValue = _p->userEnabled != settings.enabled;
-        const bool displayChangedValue = _p->display != display;
-        _p->config = config;
-        _p->configPath = path;
-        _p->input = input;
-        _p->display = display;
-        _p->view = view;
-        _p->enabled = true;
-        if (_p->exrOverrideActive && enabledChangedValue) {
-            _p->exrOverrideActive = false;
-            _p->exrOverrideSuppressed = true;
-        }
-        _p->userEnabled = settings.enabled;
-        Q_EMIT configLoaded(path);
-        _rebuildOptions();
-        if (displayChangedValue) Q_EMIT displayChanged(display);
-        if (enabledChangedValue) Q_EMIT enabledChanged(settings.enabled);
-        return true;
+        return [this, config, path, settings, input, display, view] {
+            const bool enabledChangedValue = _p->userEnabled != settings.enabled;
+            const bool displayChangedValue = _p->display != display;
+            _p->config = config;
+            _p->configPath = path;
+            _p->input = input;
+            _p->display = display;
+            _p->view = view;
+            _p->enabled = true;
+            if (_p->exrOverrideActive && enabledChangedValue) {
+                _p->exrOverrideActive = false;
+                _p->exrOverrideSuppressed = true;
+            }
+            _p->userEnabled = settings.enabled;
+            Q_EMIT configLoaded(path);
+            _rebuildOptions();
+            if (displayChangedValue) Q_EMIT displayChanged(display);
+            if (enabledChangedValue) Q_EMIT enabledChanged(settings.enabled);
+        };
     } catch (const OCIO::Exception& e) {
         if (error) *error = QString::fromUtf8(e.what());
-        return false;
+        return {};
     }
 #else
     if (error) *error = tr("OpenColorIO is not available in this build.");
-    return false;
+    return {};
 #endif
 }
 

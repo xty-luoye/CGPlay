@@ -297,6 +297,7 @@ QString MediaProbe::locateFfmpeg()
 
 QString MediaProbe::locateFfprobe()
 {
+    if (!QCoreApplication::instance() || QCoreApplication::closingDown()) return {};
     const QString componentPath =
         ComponentManager::instance().componentExecutablePath(QStringLiteral("ffmpeg"), QStringLiteral("ffprobe.exe"));
     if (!componentPath.isEmpty()) {

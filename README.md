@@ -2,11 +2,11 @@
 
 CGPlay 是面向 VFX、动画和合成审片流程的 Windows 播放器，使用 C++20、Qt 6、tlRender 和 Python 构建。项目开发目录曾使用 RVLite 名称，代码中仍保留部分命名。
 
-当前正式版为 **1.0.8.03**。已安装的用户可在应用内检查更新。
+当前正式版为 **1.0.8.04**。已安装的用户可在应用内检查更新。
 
-- [下载完整离线安装包（约 693 MiB）](https://github.com/xty-luoye/CGPlay/releases/download/v1.0.8.03/CGPlay_Setup_1.0.8.03_full.exe)
-- [从 1.0.8.02 完整版升级（约 45.5 MiB）](https://github.com/xty-luoye/CGPlay/releases/download/v1.0.8.03/CGPlay_Update_1.0.8.02_to_1.0.8.03_win64.zip)
-- [本版完整更新说明](docs/RELEASE_NOTES_1.0.8.03.md)
+- [下载完整离线安装包](https://github.com/xty-luoye/CGPlay/releases/download/v1.0.8.04/CGPlay_Setup_1.0.8.04_full.exe)
+- [从 1.0.8.03 完整版升级](https://github.com/xty-luoye/CGPlay/releases/download/v1.0.8.04/CGPlay_Update_1.0.8.03_to_1.0.8.04_win64.zip)
+- [本版完整更新说明](docs/RELEASE_NOTES_1.0.8.04.md)
 - [使用说明](docs/CGPlay_使用说明_1.0.7.md)
 - [构建说明与当前限制](docs/OFFICIAL_BUILD.md)
 - [贡献指南](CONTRIBUTING.md)

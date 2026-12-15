@@ -21,6 +21,9 @@ RUNNER = r'''
 #include "media/MediaProbe.h"
 #include "media/ThumbnailService.h"
 #include "otio/OtioExporter.h"
+#include "otio/OtioImporter.h"
+#include "features/annotation/AnnotationStorage.h"
+#include "features/annotation/AnnotationItem.h"
 #include <QApplication>
 #include <QDir>
 #include <QElapsedTimer>
@@ -178,7 +181,77 @@ static bool exportGuard() {
     CHECK(waitUntil([&]{return model.findChildren<JobHandle*>().isEmpty();}));CHECK(!model.shotAt(0).isMetadataReady());CHECK(!exporter.exportToFile(destination,&model));
     CHECK(file.open(QIODevice::ReadOnly));CHECK(QJsonDocument::fromJson(file.readAll()).toJson()==bytes);file.close();
     PlaylistModel known;ShotItem shot;shot.path=path(1);shot.name="otio-input";shot.fps=25;shot.lastFrame=99;known.addShot(shot);
-    CHECK(known.shotAt(0).isMetadataReady());CHECK(exporter.exportToFile(destination,&known));return true;
+    CHECK(known.shotAt(0).isMetadataReady());CHECK(exporter.exportToFile(destination,&known));
+    shot.firstFrame=100;shot.lastFrame=149;shot.otioTrack=0;shot.trackName="main";
+    ShotItem audio=shot;audio.path=path(2);audio.otioTrack=1;audio.trackKind="Audio";audio.trackName="mix";
+    ShotItem seq=shot;seq.otioTrack=2;seq.path=QDir::current().filePath("plate.0012.exr");seq.firstFrame=12;seq.lastFrame=18;seq.otioSequence=true;
+    CHECK(exporter.exportShotsToFile(destination,{shot,audio,seq}));
+    OtioImporter importer;int resets=0;QObject::connect(&known,&QAbstractItemModel::modelReset,[&]{++resets;});
+    CHECK(importer.importToModel(destination,&known));CHECK(resets==1&&known.rowCount()==3);
+    CHECK(known.shotAt(0).firstFrame==100&&known.shotAt(0).lastFrame==149);
+    MediaInfo opened;opened.firstFrame=0;opened.lastFrame=999;known.updateMetadata(0,opened,30);
+    CHECK(known.shotAt(0).firstFrame==100&&known.shotAt(0).lastFrame==149&&known.shotAt(0).fps==25);
+    CHECK(known.shotAt(1).trackKind=="Audio"&&known.shotAt(1).trackName=="mix");
+    CHECK(known.shotAt(2).path==seq.path&&known.shotAt(2).lastFrame==18);
+    PlaylistModel restored;restored.fromJson(known.toJson());CHECK(restored.shotAt(1).otioTrack==1);
+    CHECK(exporter.exportToFile(destination,&restored));CHECK(importer.importFile(destination).at(0).firstFrame==100);
+    const auto before = restored.toJson();
+    restored.fromJson(QJsonObject{{"shots", "invalid"}});
+    CHECK(restored.toJson()==before);
+    CHECK(!exporter.exportToFile(shot.path,&restored));
+    CHECK(!exporter.exportToFile(QDir::current().filePath("PLATE.0017.EXR"),&restored));
+    {
+    QFile source(destination);CHECK(source.open(QIODevice::ReadOnly));
+    auto timeline=QJsonDocument::fromJson(source.readAll()).object();source.close();
+    auto stack=timeline["tracks"].toObject();auto tracks=stack["children"].toArray();
+    auto track=tracks.at(0).toObject();auto clips=track["children"].toArray();
+    auto clip=clips.at(0).toObject();auto refs=clip["media_references"].toObject();
+    auto alt=refs.value(clip["active_media_reference_key"].toString()).toObject();
+    alt["target_url"]="backup.mov";refs["backup"]=alt;clip["media_references"]=refs;
+    clips[0]=clip;track["children"]=clips;tracks[0]=track;
+    track["children"]=QJsonArray{};track["enabled"]=false;tracks.insert(1,track);
+    stack["children"]=tracks;timeline["tracks"]=stack;
+    QFile input("extra.otio");CHECK(input.open(QIODevice::WriteOnly));
+    input.write(QJsonDocument(timeline).toJson());input.close();
+    PlaylistModel extra;CHECK(importer.importToModel(QFileInfo(input).absoluteFilePath(),&extra));
+    CHECK(!exporter.exportToFile("backup.mov",&extra));
+    PlaylistModel reopened;reopened.fromJson(extra.toJson());CHECK(reopened.rowCount()==3);
+    CHECK(exporter.exportToFile("roundtrip.otio",&reopened));
+    QFile result("roundtrip.otio");CHECK(result.open(QIODevice::ReadOnly));
+    auto outTracks=QJsonDocument::fromJson(result.readAll()).object()["tracks"].toObject()["children"].toArray();
+    CHECK(outTracks.size()==4&&!outTracks.at(1).toObject()["enabled"].toBool(true));
+    auto malformed=extra.toJson();auto rows=malformed["shots"].toArray();
+    auto badRow=rows.at(0).toObject();badRow["clip"]=QJsonObject{};rows[0]=badRow;
+    malformed["shots"]=rows;CHECK(!PlaylistModel::validJson(malformed));
+    }
+    bool done=false,success=false;
+    OtioImporter::importAsync(destination,&known,[&](bool ok){success=ok;done=true;});
+    known.setStatusColor(0,Qt::green);
+    CHECK(waitUntil([&]{return done;}));CHECK(!success&&known.statusColorAt(0)==Qt::green);
+    done=false;
+    OtioImporter::importAsync(destination,&known,[&](bool ok){success=ok;done=true;});
+    known.addShot(shot);CHECK(waitUntil([&]{return done;}));CHECK(!success&&known.rowCount()==4);
+    CHECK(file.open(QIODevice::ReadOnly));auto bad=file.readAll();file.close();
+    CHECK(bad.contains(audio.path.toUtf8()));bad.replace(audio.path.toUtf8(),"");
+    CHECK(file.open(QIODevice::WriteOnly));file.write(bad);file.close();
+    CHECK(!importer.importToModel(destination,&known));CHECK(known.rowCount()==4&&resets==1);
+    std::vector<ShotItem> many(5000,shot);CHECK(known.replaceShots(std::move(many)));CHECK(resets==2&&known.rowCount()==5000);
+    return true;
+}
+static bool reviewIntegrity(){
+    const auto a=AnnotationStorage::getReviewPath("clip.mov");
+    const auto b=AnnotationStorage::getReviewPath("clip.mp4");
+    CHECK(a!=b);
+    AnnotationItem x;x.color=QColor(1,2,3,32);x.points.append(QPointF(1,2));
+    CHECK(AnnotationStorage::save({x},a));
+    CHECK(!AnnotationStorage::save({x,x},a));
+    auto rows=AnnotationStorage::load(a);CHECK(rows.size()==1&&rows.front().color.alpha()==32);
+    QFile file(b);CHECK(file.open(QIODevice::WriteOnly));
+    file.write(R"({"annotations":[{"id":"bad","color":"#ffffff","points":[]}]})");file.close();
+    CHECK(!AnnotationStorage::load(b,&rows,nullptr));CHECK(rows.size()==1&&rows.front().id==x.id);
+    CHECK(file.open(QIODevice::WriteOnly));file.write(R"({"version":99,"annotations":[]})");file.close();
+    CHECK(!AnnotationStorage::load(b,&rows,nullptr));CHECK(rows.size()==1&&rows.front().id==x.id);
+    return true;
 }
 int main(int argc,char**argv){
     QApplication app(argc,argv);app.setProperty("cgplay.automationBackground",true);QThreadPool::globalInstance()->setMaxThreadCount(4);
@@ -195,7 +268,7 @@ int main(int argc,char**argv){
     }
     QFile::remove("probe_calls.txt");
     const QString scenario=argc>1?QString::fromLocal8Bit(argv[1]):QString();
-    const bool ok=scenario=="bulk-rows"?bulkRows():scenario=="drop"?drop():scenario=="remove-sort"?removedAndSorted():scenario=="clear-readd"?clearReadd():scenario=="restore"?restore():scenario=="queue"?queue():scenario=="queued-completion"?queuedCompletion():scenario=="destroy"?destroyed():scenario=="pending-persistence"?pendingPersistence():scenario=="confirmed-metadata"?confirmedMetadataWins():scenario=="export-guard"&&exportGuard();
+    const bool ok=scenario=="review-integrity"?reviewIntegrity():scenario=="bulk-rows"?bulkRows():scenario=="drop"?drop():scenario=="remove-sort"?removedAndSorted():scenario=="clear-readd"?clearReadd():scenario=="restore"?restore():scenario=="queue"?queue():scenario=="queued-completion"?queuedCompletion():scenario=="destroy"?destroyed():scenario=="pending-persistence"?pendingPersistence():scenario=="confirmed-metadata"?confirmedMetadataWins():scenario=="export-guard"&&exportGuard();
     QThreadPool::globalInstance()->waitForDone();int visible=0;EnumWindows([](HWND h,LPARAM p)->BOOL{DWORD pid=0;GetWindowThreadProcessId(h,&pid);if(pid==GetCurrentProcessId()&&IsWindowVisible(h))++*reinterpret_cast<int*>(p);return TRUE;},reinterpret_cast<LPARAM>(&visible));
     report["scenario"]=scenario;report["passed"]=fixturesReady&&ok&&visible==0&&uiImages==0;report["background"]=qEnvironmentVariable("QT_QPA_PLATFORM")=="offscreen";report["visiblePlatformWindows"]=visible;report["thumbnailPeak"]=peak.load();report["thumbnailCanceled"]=canceled.load();report["uiImages"]=uiImages.load();
     std::puts(QJsonDocument(report).toJson(QJsonDocument::Compact).constData());return report["passed"].toBool()?0:1;
@@ -231,7 +304,7 @@ class PlaylistAsyncContract(unittest.TestCase):
         (source / "probe.cpp").write_text(PROBE, encoding="utf-8")
         paths = ["src/features/playlist/PlaylistModel.cpp", "src/features/playlist/PlaylistModel.h",
                  "src/common/jobs/JobSystem.cpp", "src/common/jobs/JobSystem.h", "src/services/media/MediaProbe.cpp",
-                 "src/features/otio/OtioExporter.cpp"]
+                 "src/features/otio/OtioExporter.cpp", "src/features/otio/OtioImporter.cpp", "src/features/annotation/AnnotationStorage.cpp"]
         (source / "CMakeLists.txt").write_text(
             "cmake_minimum_required(VERSION 3.21)\nproject(PlaylistAsyncTest LANGUAGES CXX)\n"
             "set(CMAKE_CXX_STANDARD 17)\nset(CMAKE_AUTOMOC ON)\nfind_package(Qt6 REQUIRED COMPONENTS Core Gui Widgets Concurrent)\n"
@@ -252,6 +325,10 @@ class PlaylistAsyncContract(unittest.TestCase):
                 raise AssertionError(f"{name} failed:\n{result.stdout[-5000:]}\n{result.stderr[-1000:]}")
         cls.runner = build / "Release/playlist_async_runner.exe"
         cls.probe = build / "Release/delayed_ffprobe.exe"
+        # Windows resolves the native runner's runtime before Qt can inspect its plugin path.
+        import shutil
+        for dll in ("Qt6Core.dll", "Qt6Widgets.dll", "Qt6Gui.dll"):
+            shutil.copy2(QT / "bin" / dll, cls.runner.parent / dll)
 
     def scenario(self, name):
         work = ARTIFACT / name
@@ -259,6 +336,7 @@ class PlaylistAsyncContract(unittest.TestCase):
         env = os.environ.copy()
         env["PATH"] = os.pathsep.join([str(QT / "bin"), str(TL / "bin"), env.get("PATH", "")])
         env["QT_QPA_PLATFORM"] = "offscreen"
+        env["QT_PLUGIN_PATH"] = str(QT / "plugins")
         env["CGPLAY_AUDIT_FFPROBE"] = str(self.probe)
         result = subprocess.run([str(self.runner), name], cwd=work, env=env, capture_output=True,
                                 text=True, encoding="utf-8", errors="replace", creationflags=NO_WINDOW, timeout=30)
@@ -282,6 +360,7 @@ class PlaylistAsyncContract(unittest.TestCase):
     def test_destruction_cancels_pending_metadata(self): self.scenario("destroy")
     def test_pending_session_preserves_unknown_and_explicit_fps(self): self.scenario("pending-persistence")
     def test_confirmed_metadata_and_fps_reject_late_probe(self): self.scenario("confirmed-metadata")
+    def test_review_integrity(self): self.scenario("review-integrity")
     def test_otio_never_writes_pending_or_failed_placeholder_rows(self): self.scenario("export-guard")
 
 

@@ -97,6 +97,9 @@ PlayerConfiguration playerConfiguration(const std::shared_ptr<tl::Timeline>& tim
         ioInfo.video.front().getByteCount() >= 8 * 1024 * 1024;
     config.normalAudioGB = pOpts.cache.audioGB;
     if (config.primeCache) {
+        const double rate = timeline->getTimeRange().duration().rate();
+        if (std::isfinite(rate) && rate > 0.0)
+            pOpts.cache.readBehind = static_cast<float>(cache->readBehindFrames() / rate);
         // Decode a short playable lead before filling a multi-gigabyte review cache.
         constexpr double bytesPerGB = 1024.0 * 1024.0 * 1024.0;
         const double frameGB = ioInfo.video.front().getByteCount() / bytesPerGB;
@@ -929,7 +932,10 @@ void PlaybackController::_createPlayer(
             }
         }
 
-        const auto config = playerConfiguration(timeline, _p->cache, preparedForStartup);
+        // Normal file opens also need bounded startup queues for large hardware frames.
+        const auto& video = timeline->getIOInfo().video;
+        const bool largeHardwareVideo = tryHardware && !video.empty() && video.front().size.w > 4096;
+        const auto config = playerConfiguration(timeline, _p->cache, preparedForStartup || largeHardwareVideo);
         const auto normalAudioGB = config.normalAudioGB;
         const bool primeCache = config.primeCache;
         auto player = std::exchange(_p->primedPlayer, {});
@@ -963,21 +969,43 @@ void PlaybackController::_createPlayer(
         if (primeCache) {
             auto* growth = new QTimer(this);
             growth->setSingleShot(true);
-            const bool gradual = timeline->getIOInfo().video.front().size.w <= 4096;
-            connect(growth, &QTimer::timeout, this, [this, growth, gradual, generation = _p->openGeneration, normalAudioGB] {
+            const bool largeFrames = timeline->getIOInfo().video.front().size.w > 4096;
+            connect(growth, &QTimer::timeout, this, [this, growth, largeFrames, generation = _p->openGeneration,
+                normalAudioGB, waitingForRestore = false, expected = _p->player->getCacheOptions()]() mutable {
                 if (generation != _p->openGeneration || !_p->player) {
                     growth->deleteLater();
                     return;
                 }
                 auto options = _p->player->getCacheOptions();
+                // Paused HEVC seeks and manual cache changes take ownership of the
+                // window. Never grow or overwrite a window we did not install.
+                if (!(options == expected)) {
+                    auto seekWindow = expected;
+                    seekWindow.videoGB *= .75F;
+                    seekWindow.readBehind = 0.F;
+                    if (largeFrames && expected.readBehind > 0.F && options == seekWindow) {
+                        waitingForRestore = true;
+                        growth->start(1000);
+                    } else {
+                        growth->deleteLater();
+                    }
+                    return;
+                }
+                if (waitingForRestore) {
+                    waitingForRestore = false;
+                    growth->start(4500);
+                    return;
+                }
                 options.audioGB = normalAudioGB;
                 // A jump to the full review cache can queue several gigabytes
                 // of decoding while a second 4K window is opening.
                 const float target = static_cast<float>(_p->cache->ramCacheSizeGB());
-                if (gradual && options.videoGB + 0.25F < target) {
-                    options.videoGB += 0.25F;
+                const float increment = largeFrames ? 0.125F : 0.25F;
+                if (options.videoGB + increment < target) {
+                    options.videoGB += increment;
+                    expected = options;
                     _p->player->setCacheOptions(options);
-                    growth->start(500);
+                    growth->start(largeFrames ? 1000 : 500);
                     return;
                 }
                 _p->player->setCacheOptions(options);

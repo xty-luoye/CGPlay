@@ -676,6 +676,7 @@ QVector<GeneratedSubtitleCue> SubtitleGenerationService::readSubtitleFile(const 
         return readAssSubtitleFile(subtitlePath);
     }
 
+    if (subtitlePath.isEmpty()) return {};
     QFile file(subtitlePath);
     if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
         return {};

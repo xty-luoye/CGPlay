@@ -664,27 +664,23 @@ void PlaylistPanel::_onImportOtio()
 {
     QString path = QFileDialog::getOpenFileName(this, QString::fromUtf8("导入 OTIO"), {}, "OTIO (*.otio);;JSON (*.json)");
     if (path.isEmpty()) return;
-    OtioImporter i;
-    if (i.importToModel(path, _p->model)) {
+    OtioImporter::importAsync(path, _p->model, [this](bool ok) {
         auto* mw = qobject_cast<QMainWindow*>(window());
-        if (mw && mw->statusBar()) mw->statusBar()->showMessage(QString::fromUtf8("OTIO 已导入"), 3000);
-    }
+        if (mw && mw->statusBar()) mw->statusBar()->showMessage(ok
+            ? QStringLiteral("OTIO 已导入")
+            : QStringLiteral("未替换播放列表。请检查媒体引用、剪辑范围、间隙或导入期间的列表变更。"), 8000);
+    });
 }
 void PlaylistPanel::_onExportOtio()
 {
     if (_p->model->rowCount()==0) return;
     QString path = QFileDialog::getSaveFileName(this, QString::fromUtf8("导出 OTIO"), "timeline.otio", "OTIO (*.otio)");
     if (path.isEmpty()) return;
-    OtioExporter e;
-    if (e.exportToFile(path, _p->model)) {
-        auto* mw = qobject_cast<QMainWindow*>(window());
-        if (mw && mw->statusBar()) mw->statusBar()->showMessage(QString::fromUtf8("OTIO 已导出"), 3000);
-    } else {
-        QMessageBox::warning(this, QStringLiteral("OTIO 导出失败"),
-            e.errorString().isEmpty()
-                ? QStringLiteral("无法写入 OTIO 文件，请检查保存位置。")
-                : e.errorString());
-    }
+    OtioExporter::exportAsync(path, _p->model, [this](const QString& error) {
+        if (!error.isEmpty()) QMessageBox::warning(this, QStringLiteral("OTIO 导出失败"), error);
+        else if (auto* mw = qobject_cast<QMainWindow*>(window()))
+            mw->statusBar()->showMessage(QStringLiteral("OTIO 已导出"), 3000);
+    });
 }
 
 } // namespace cgplay

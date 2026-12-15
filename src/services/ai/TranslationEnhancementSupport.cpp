@@ -80,7 +80,8 @@ QString defaultOcrHelperPath(const ComponentRuntimePaths& runtime)
 
 QString defaultCodexExecutablePath()
 {
-    const QString appDir = QCoreApplication::applicationDirPath();
+    const QString appDir = QCoreApplication::instance() && !QCoreApplication::closingDown()
+        ? QCoreApplication::applicationDirPath() : QString{};
     const QStringList candidates{
         QProcessEnvironment::systemEnvironment().value(QStringLiteral("CGPLAY_CODEX_EXECUTABLE")),
         QDir(appDir).filePath(QStringLiteral("runtime/codex/codex.exe")),

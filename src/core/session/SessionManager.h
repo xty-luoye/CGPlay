@@ -10,6 +10,8 @@
 #include <QTimer>
 #include <memory>
 #include <optional>
+#include <functional>
+#include <QFuture>
 
 namespace cgplay {
 
@@ -40,6 +42,9 @@ public:
     bool save(const QString& path = {}) override;
     bool load(const QString& path) override;
     bool saveAs() override;
+    double restoreFps(const QString& path) const;
+    void playlistEdited();
+    bool acceptsMediaRange(int frames);
     bool isRestoring() const { return _pendingRestore.has_value(); }
 
     // ── 自动保存 ──────────────────────────────────────────────────────────
@@ -82,9 +87,12 @@ private:
         quint64 generation = 0;
         bool recovery = false;
         bool playerOpening = false;
+        std::function<void()> commitColor;
     };
     std::optional<PendingRestore> _pendingRestore;
     quint64 _restoreGeneration = 0;
+    QFuture<void> _recoveryWrite;
+    bool _committing = false;
     bool _openingRestoreMedia = false;
     bool _preserveRecovery = false;
 

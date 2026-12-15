@@ -4,6 +4,7 @@
 #include "AnnotationItem.h"
 
 #include <QFile>
+#include <QSet>
 #include <QSaveFile>
 #include <QFileInfo>
 #include <QDir>
@@ -24,12 +25,16 @@ bool AnnotationStorage::save(const QVector<AnnotationItem>& annotations,
     root["version"] = 1;
 
     QJsonArray arr;
+    QSet<QString> ids;
     for (const auto& ann : annotations) {
+        if (!ann.isValid() || ann.id.trimmed().isEmpty() || ids.contains(ann.id) || !ann.color.isValid())
+            return false;
+        ids.insert(ann.id);
         QJsonObject obj;
         obj["id"]           = ann.id;
         obj["frame"]        = ann.frame;
         obj["type"]         = annotationTypeString(ann.type);
-        obj["color"]        = ann.color.name();
+        obj["color"]        = ann.color.name(QColor::HexArgb);
         obj["author"]       = ann.author;
         obj["created_time"] = ann.createdTime;
         obj["comment"]      = ann.comment;
@@ -101,8 +106,11 @@ bool AnnotationStorage::load(const QString& filepath, QVector<AnnotationItem>* a
         return fail(QStringLiteral("无效的批注 JSON：缺少 annotations 数组"));
 
     auto root = doc.object();
+    if (root.contains("version") && root["version"].toInt(-1) != 1)
+        return fail(QStringLiteral("不支持的批注版本"));
     auto arr  = root["annotations"].toArray();
 
+    QSet<QString> ids;
     for (const auto& val : arr) {
         if (!val.isObject()) return fail(QStringLiteral("无效的批注记录"));
         auto obj = val.toObject();
@@ -139,6 +147,10 @@ bool AnnotationStorage::load(const QString& filepath, QVector<AnnotationItem>* a
         ann.status   = reviewStatusFromString(obj["status"].toString("Open"));
         ann.assignee = obj["assignee"].toString("Other");
 
+        if (!ann.isValid() || ann.id.trimmed().isEmpty() || ids.contains(ann.id) || !ann.color.isValid() ||
+            (obj.contains("frame") && obj["frame"] != QJsonValue(ann.frame)))
+            return fail(QStringLiteral("无效的批注坐标、颜色、帧号或重复标识"));
+        ids.insert(ann.id);
         result.append(ann);
     }
     *annotations = std::move(result);
@@ -151,7 +163,7 @@ QString AnnotationStorage::getReviewPath(const QString& mediaPath)
     QFileInfo fi(mediaPath);
     if (fi.isDir())
         return fi.absoluteFilePath() + ".review.json";
-    return fi.absolutePath() + "/" + fi.completeBaseName() + ".review.json";
+    return fi.absoluteFilePath() + ".review.json";
 }
 
 } // namespace cgplay

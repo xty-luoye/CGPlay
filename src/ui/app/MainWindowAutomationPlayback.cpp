@@ -935,6 +935,17 @@ QJsonArray MainWindow::_runPlaybackInteractionSmokeChecks(const QString& mediaPa
                 changes >= 54 && maxLag < .5 && native->getCacheOptions() == saved,
                 {{"sourceFrameChanges", changes}, {"maxClockGapSeconds", maxLag},
                  {"cacheRestored", native->getCacheOptions() == saved}});
+            if (qEnvironmentVariableIsSet("CGPLAY_CHECK_CACHE_GROWTH")) {
+                QJsonArray samples;
+                for (int i = 0; i < 30; ++i) {
+                    settlePlaybackInteraction(1000);
+                    samples.append(native->getCacheOptions().videoGB);
+                }
+                add("HEVC prefetch resumes after temporary seek window",
+                    native->getCacheOptions().videoGB > saved.videoGB,
+                    {{"initial", saved.videoGB}, {"samplesGB", samples}});
+                native->setCacheOptions(saved);
+            }
             playback->pause();
             playback->seekToFrame(10);
             const bool pending = native->getCacheOptions().readBehind == 0.F;
