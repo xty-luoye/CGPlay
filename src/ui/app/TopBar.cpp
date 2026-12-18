@@ -1,7 +1,13 @@
 #include "TopBar.h"
+#include <QFileIconProvider>
+#include <QFileInfo>
+#include <QDir>
+#include "../../common/theme/ReviewStyle.h"
 
 #include <QFrame>
 #include <QHBoxLayout>
+#include <QHelpEvent>
+#include <QToolTip>
 #include <QApplication>
 #include <QMouseEvent>
 #include <QPainter>
@@ -13,119 +19,7 @@
 
 namespace cgplay {
 
-static const char* kTopBarBg = "#0b1016";
-static const char* kTopBarGlow = "#121a22";
-static const char* kText = "#dce1e8";
-static const char* kMuted = "#8d96a2";
-static const char* kAccent = "#ff7a1a";
-
-namespace {
-
-QColor themeColor(const char* propertyName, const QColor& fallback)
-{
-    if (!qApp) return fallback;
-    const QColor value(qApp->property(propertyName).toString());
-    return value.isValid() ? value : fallback;
-}
-
-QColor surfaceColor(const char* propertyName, const QColor& fallback, const char* opacityProperty, int fallbackOpacity)
-{
-    QColor color = themeColor(propertyName, fallback);
-    const int opacity = qApp ? qBound(0, qApp->property(opacityProperty).toInt(), 100) : fallbackOpacity;
-    color.setAlpha(qRound(opacity * 255.0 / 100.0));
-    return color;
-}
-
-bool lightTheme()
-{
-    return qApp && qApp->property("cgplay.themeMode").toString().compare(QStringLiteral("light"), Qt::CaseInsensitive) == 0;
-}
-
-class BrandBadge final : public QWidget
-{
-public:
-    explicit BrandBadge(QWidget* parent = nullptr)
-        : QWidget(parent)
-    {
-        setFixedSize(29, 20);
-        setAttribute(Qt::WA_TransparentForMouseEvents);
-    }
-
-protected:
-    void paintEvent(QPaintEvent*) override
-    {
-        QPainter painter(this);
-        painter.setRenderHint(QPainter::Antialiasing, true);
-
-        QPainterPath metal;
-        metal.moveTo(5.1, 2.2);
-        metal.lineTo(8.9, 2.2);
-        metal.cubicTo(7.6, 4.9, 7.6, 15.1, 8.9, 17.8);
-        metal.lineTo(5.1, 17.8);
-        metal.cubicTo(2.6, 17.8, 1.3, 16.4, 1.3, 13.7);
-        metal.lineTo(1.3, 6.3);
-        metal.cubicTo(1.3, 3.6, 2.6, 2.2, 5.1, 2.2);
-        metal.closeSubpath();
-
-        QPainterPath flag;
-        flag.moveTo(10.0, 3.0);
-        flag.lineTo(22.2, 3.0);
-        flag.cubicTo(24.8, 3.0, 26.5, 4.3, 26.5, 6.4);
-        flag.lineTo(26.5, 13.6);
-        flag.cubicTo(26.5, 15.7, 24.8, 17.0, 22.2, 17.0);
-        flag.lineTo(10.0, 17.0);
-        flag.cubicTo(7.7, 14.9, 7.9, 11.8, 9.6, 10.0);
-        flag.cubicTo(7.9, 8.2, 7.7, 5.1, 10.0, 3.0);
-        flag.closeSubpath();
-
-        auto fillShadow = [&](const QPainterPath& path, const QPointF& offset, int alpha) {
-            painter.save();
-            painter.translate(offset);
-            painter.fillPath(path, QColor(0, 0, 0, alpha));
-            painter.restore();
-        };
-
-        fillShadow(metal, QPointF(0.0, 0.8), 52);
-        fillShadow(flag, QPointF(0.0, 0.8), 44);
-
-        QLinearGradient metalGrad(1.3, 2.2, 8.9, 17.8);
-        metalGrad.setColorAt(0.0, QColor("#8ea1b4"));
-        metalGrad.setColorAt(0.48, QColor("#718395"));
-        metalGrad.setColorAt(1.0, QColor("#566574"));
-        painter.fillPath(metal, metalGrad);
-
-        QLinearGradient flagGrad(8.8, 2.8, 26.5, 17.0);
-        flagGrad.setColorAt(0.0, QColor("#ff9b42"));
-        flagGrad.setColorAt(0.52, QColor("#ff7a1a"));
-        flagGrad.setColorAt(1.0, QColor("#eb6213"));
-        painter.fillPath(flag, flagGrad);
-
-        painter.setPen(QPen(QColor(255, 255, 255, 22), 0.9));
-        painter.drawPath(metal);
-        painter.setPen(QPen(QColor(255, 214, 180, 36), 0.9));
-        painter.drawPath(flag);
-
-        painter.setPen(Qt::NoPen);
-        painter.setBrush(QColor(255, 255, 255, 28));
-        painter.drawRoundedRect(QRectF(11.4, 4.0, 12.2, 2.2), 1.1, 1.1);
-
-        QPainterPath playShadow;
-        playShadow.moveTo(12.7, 7.0);
-        playShadow.lineTo(12.7, 13.0);
-        playShadow.lineTo(18.2, 10.0);
-        playShadow.closeSubpath();
-        fillShadow(playShadow, QPointF(0.55, 0.7), 62);
-
-        QPainterPath play;
-        play.moveTo(12.2, 6.5);
-        play.lineTo(12.2, 12.9);
-        play.lineTo(18.0, 9.7);
-        play.closeSubpath();
-        painter.fillPath(play, QColor("#f4f7fb"));
-    }
-};
-
-} // namespace
+using review::Glyph;
 
 struct TopBar::Private
 {
@@ -148,6 +42,11 @@ struct TopBar::Private
     QPushButton* btnMin = nullptr;
     QPushButton* btnMax = nullptr;
     QPushButton* btnClose = nullptr;
+    QToolButton* focus = nullptr;
+    QToolButton* left = nullptr;
+    QToolButton* right = nullptr;
+    QString title;
+    QRect titleRect;
 
     QPoint dragPos;
     bool dragging = false;
@@ -157,8 +56,9 @@ TopBar::TopBar(QWidget* parent)
     : QWidget(parent)
     , _p(std::make_unique<Private>())
 {
-    setFixedHeight(56);
+    setFixedHeight(58);
     _setupUI();
+    applyReviewStyle();
 }
 
 TopBar::~TopBar() = default;
@@ -183,13 +83,8 @@ QPushButton* TopBar::_makeMenuBtn(const QString& text)
     auto* btn = new QPushButton(text, this);
     btn->setFlat(true);
     btn->setCursor(Qt::PointingHandCursor);
-    btn->setFixedHeight(56);
-    btn->setStyleSheet(QString(
-        "QPushButton{color:%1;background:transparent;border:none;padding:0 12px;"
-        "font-family:'Microsoft YaHei UI','Segoe UI';font-size:13px;}"
-        "QPushButton:hover{color:%2;background:rgba(255,255,255,0.028);}"
-        "QPushButton:pressed{color:%3;}")
-        .arg(kMuted, kText, kAccent));
+    btn->setFixedHeight(46);
+    btn->setProperty("cgplay.menuButton",true);
     return btn;
 }
 
@@ -199,11 +94,9 @@ QPushButton* TopBar::_makeWindowBtn(const QString& text, const QString& tip, boo
     btn->setFlat(true);
     btn->setToolTip(tip);
     btn->setCursor(Qt::PointingHandCursor);
-    btn->setFixedSize(34, 30);
-    btn->setStyleSheet(QString(
-        "QPushButton{color:%1;background:transparent;border:none;border-radius:7px;font-size:0px;}"
-        "QPushButton:hover{color:#ffffff;background:%2;}")
-        .arg(kMuted, danger ? "#b72525" : "rgba(255,255,255,0.065)"));
+    btn->setFixedSize(39, 34);
+    btn->setAccessibleName(tip);
+    btn->setProperty("danger",danger);
     return btn;
 }
 
@@ -221,15 +114,19 @@ void TopBar::_setupUI()
     layout->setContentsMargins(18, 0, 10, 0);
     layout->setSpacing(0);
 
-    auto* badge = new BrandBadge(this);
+    auto* badge = new QLabel(this);
+    badge->setFixedSize(34,34);
+    auto icon = qApp->windowIcon();
+    if (icon.isNull()) icon = QFileIconProvider().icon(QFileInfo(QCoreApplication::applicationFilePath()));
+    badge->setPixmap(icon.pixmap(QSize(34,34),devicePixelRatioF()));
+    badge->setAttribute(Qt::WA_TransparentForMouseEvents);
+    badge->setStyleSheet("background:transparent;padding:0;border:none;");
     layout->addWidget(badge, 0, Qt::AlignVCenter);
-    layout->addSpacing(8);
-
+    layout->addSpacing(9);
     _p->logoLabel = new QLabel("CGPlay", this);
-    _p->logoLabel->setStyleSheet(
-        "QLabel{color:#ffffff;background:transparent;font-family:'Segoe UI';font-size:16px;font-weight:700;}");
+    _p->logoLabel->setAttribute(Qt::WA_TransparentForMouseEvents);
     layout->addWidget(_p->logoLabel);
-    layout->addSpacing(18);
+    layout->addSpacing(16);
 
     _p->btnFile = _makeMenuBtn(QStringLiteral("文件"));
     _p->btnView = _makeMenuBtn(QStringLiteral("视图"));
@@ -240,47 +137,39 @@ void TopBar::_setupUI()
     _p->btnPlayback = _makeMenuBtn(QStringLiteral("播放"));
     _p->btnHelp = _makeMenuBtn(QStringLiteral("帮助"));
 
-    _p->btnFile->setText(QString::fromUtf8("文件"));
-    _p->btnView->setText(QString::fromUtf8("视图"));
-    _p->btnWindow->setText(QString::fromUtf8("窗口"));
-    _p->btnColor->setText(QString::fromUtf8("颜色"));
-    _p->btnAudio->setText(QString::fromUtf8("音频"));
-    _p->btnPlayback->setText(QString::fromUtf8("播放"));
-    _p->btnHelp->setText(QString::fromUtf8("帮助"));
-
-    layout->addWidget(_p->btnFile);
-    layout->addWidget(_p->btnView);
-    layout->addWidget(_p->btnWindow);
-    layout->addWidget(_p->btnOtio);
-    layout->addWidget(_p->btnColor);
-    layout->addWidget(_p->btnAudio);
-    layout->addWidget(_p->btnPlayback);
-    layout->addWidget(_p->btnHelp);
+    for(auto* button : {_p->btnFile, _p->btnView, _p->btnPlayback, _p->btnColor,
+                         _p->btnAudio, _p->btnWindow, _p->btnHelp, _p->btnOtio})
+        layout->addWidget(button);
+    // OTIO stays reachable in the overflow menu on every width.
+    _p->btnOtio->hide();
     layout->addStretch();
-
-    auto addDivider = [this, layout]() {
-        auto* divider = new QFrame(this);
-        divider->setObjectName(QStringLiteral("TopBarStatusDivider"));
-        divider->setFixedSize(1, 18);
-        divider->setStyleSheet("QFrame{background:rgba(255,255,255,0.06);border:none;}");
-        layout->addWidget(divider);
-        layout->addSpacing(7);
-    };
 
     _p->lblFPS = _makeStatusLabel("-- FPS");
     _p->lblDecoder = _makeStatusLabel("--");
     _p->lblCodec = _makeStatusLabel("--");
     _p->lblResolution = _makeStatusLabel("--");
+    for (auto* label : {_p->lblFPS, _p->lblDecoder, _p->lblCodec, _p->lblResolution})
+        label->hide();
 
-    layout->addWidget(_p->lblFPS);
-    addDivider();
-    layout->addWidget(_p->lblDecoder);
-    addDivider();
-    layout->addWidget(_p->lblCodec);
-    addDivider();
-    layout->addWidget(_p->lblResolution);
-    layout->addSpacing(6);
-
+    auto toggle = [this,layout](const char* id, const QString& name, int width) {
+        auto* b=new QToolButton(this);
+        b->setObjectName(QString::fromLatin1(id)); b->setCheckable(true);
+        b->setFixedSize(width,35); b->setAccessibleName(name); b->setToolTip(name);
+        b->setCursor(Qt::PointingHandCursor); b->setIconSize(QSize(20,20));
+        layout->addWidget(b);
+        return b;
+    };
+    _p->focus=toggle("WorkspaceFocus", QStringLiteral("专注模式"),114);
+    _p->focus->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    _p->focus->setText(QStringLiteral("专注模式"));
+    connect(_p->focus,&QToolButton::toggled,this,[this](bool on){
+        _p->focus->setText(on ? QStringLiteral("退出专注") : QStringLiteral("专注模式"));
+    });
+    layout->addSpacing(14);
+    _p->left=toggle("WorkspacePlaylist", QStringLiteral("播放列表"),38);
+    layout->addSpacing(8);
+    _p->right=toggle("WorkspaceReview", QStringLiteral("审阅面板"),38);
+    layout->addSpacing(10);
     _p->btnSettings = _makeWindowBtn(QString(), QStringLiteral("设置"));
     _p->btnSettings->setObjectName(QStringLiteral("TopBarSettings"));
     _p->btnSettings->setAccessibleName(QStringLiteral("设置"));
@@ -316,27 +205,72 @@ void TopBar::_setupUI()
     });
 }
 
+QToolButton* TopBar::focusButton() const { return _p->focus; }
+QToolButton* TopBar::leftButton() const { return _p->left; }
+QToolButton* TopBar::rightButton() const { return _p->right; }
+
+void TopBar::setDocumentPaths(const QString& mediaPath, const QString& sessionPath)
+{
+    // Project identity belongs in the details. It must not compete with or
+    // displace the active filename, even when the window is very wide.
+    _p->title = mediaPath.isEmpty() ? QFileInfo(sessionPath).completeBaseName()
+                                    : QFileInfo(mediaPath).fileName();
+    QStringList paths{sessionPath, mediaPath};
+    paths.removeAll(QString{});
+    const QString details = QDir::toNativeSeparators(paths.join(QLatin1Char('\n')));
+    if (details != toolTip() && !toolTip().isEmpty() && QToolTip::text() == toolTip())
+        QToolTip::hideText();
+    setAccessibleName(_p->title);
+    setAccessibleDescription(details);
+    setToolTip(details);
+    _p->titleRect = {};
+    update();
+}
+
+bool TopBar::event(QEvent* event)
+{
+    if (event->type() == QEvent::ToolTip) {
+        auto* help = static_cast<QHelpEvent*>(event);
+        if (!_p->titleRect.contains(help->pos()) || toolTip().isEmpty()) {
+            event->ignore();
+            return true;
+        }
+        QToolTip::showText(help->globalPos(), toolTip(), this, _p->titleRect);
+        return true;
+    }
+    return QWidget::event(event);
+}
+
+void TopBar::applyReviewStyle()
+{
+    _p->logoLabel->setStyleSheet(QStringLiteral("QLabel{background:transparent;color:%1;font:700 21px 'Segoe UI';padding:0;border:0;}").arg(review::text().name()));
+    for (auto* b : findChildren<QPushButton*>()) {
+        b->setStyleSheet(b->property("cgplay.menuButton").toBool()
+            ? QStringLiteral("QPushButton{background:transparent;color:%1;border:0;padding:0 13px;font:500 16px 'Microsoft YaHei UI';}"
+                             "QPushButton:hover{background:%2;border-radius:5px;color:%3;}")
+                  .arg(review::mix(review::text(),review::panel(),14).name(),review::hover().name(),review::accent().name())
+            : QStringLiteral("QPushButton{background:transparent;border:0;padding:0;border-radius:5px;}"
+                             "QPushButton:hover{background:%1;}")
+                  .arg(b->property("danger").toBool()?QStringLiteral("#bc3c3c"):review::hover().name()));
+    }
+    for(auto* b : {_p->focus,_p->left,_p->right})b->setStyleSheet(review::flatButtons(14));
+    _p->focus->setIcon(review::icon(Glyph::Focus));
+    _p->left->setIcon(review::icon(Glyph::Left));
+    _p->right->setIcon(review::icon(Glyph::Right));
+    update();
+}
+
 void TopBar::resizeEvent(QResizeEvent* event)
 {
     QWidget::resizeEvent(event);
-    const int available = event ? event->size().width() : width();
-    const bool hideStatus = available < 1180;
-    const bool compactMenus = available < 930;
-    const bool narrowMenus = available < 720;
-
-    for (QLabel* label : {_p->lblFPS, _p->lblDecoder, _p->lblCodec, _p->lblResolution}) {
-        if (label) label->setVisible(!hideStatus);
-    }
-    for (QFrame* divider : findChildren<QFrame*>(QStringLiteral("TopBarStatusDivider"))) {
-        if (divider) divider->setVisible(!hideStatus);
-    }
-
-    for (QPushButton* button : {_p->btnWindow, _p->btnOtio, _p->btnColor, _p->btnAudio}) {
-        if (button) button->setVisible(!compactMenus);
-    }
-    for (QPushButton* button : {_p->btnFile, _p->btnView, _p->btnPlayback, _p->btnHelp}) {
-        if (button) button->setVisible(!narrowMenus);
-    }
+    const int w = width();
+    for (auto* button : {_p->btnWindow, _p->btnColor, _p->btnAudio})
+        button->setVisible(w >= 1030);
+    for (auto* button : {_p->btnFile, _p->btnView, _p->btnPlayback, _p->btnHelp})
+        button->setVisible(w >= 795);
+    _p->focus->setToolButtonStyle(w < 1130 ? Qt::ToolButtonIconOnly : Qt::ToolButtonTextBesideIcon);
+    _p->focus->setFixedWidth(w < 1130 ? 38 : 114);
+    _p->logoLabel->setVisible(w >= 560);
 }
 
 void TopBar::_toggleMaximized()
@@ -351,34 +285,36 @@ void TopBar::paintEvent(QPaintEvent* event)
     QPainter painter(this);
     painter.setRenderHint(QPainter::Antialiasing, true);
 
-    const bool light = lightTheme();
-    const QColor toolbar = surfaceColor("cgplay.toolbarColor", QColor(kTopBarBg), "cgplay.toolbarOpacity", 92);
-    const QColor accent = themeColor("cgplay.accentColor", QColor(kAccent));
-    const QColor border = themeColor("cgplay.borderColor", QColor(255, 255, 255, 24));
-
-    QLinearGradient base(0, 0, 0, height());
-    base.setColorAt(0.0, light ? toolbar.lighter(104) : toolbar.darker(112));
-    base.setColorAt(1.0, light ? toolbar.darker(104) : toolbar);
-    painter.fillRect(rect(), base);
-
-    if (!light) {
-        QRadialGradient glow(width() * 0.64, -8.0, width() * 0.34);
-        glow.setColorAt(0.0, QColor(accent.red(), accent.green(), accent.blue(), 42));
-        glow.setColorAt(0.38, QColor(accent.red(), accent.green(), accent.blue(), 14));
-        glow.setColorAt(1.0, QColor(0, 0, 0, 0));
-        painter.fillRect(rect(), glow);
-    }
-
-    painter.setPen(Qt::NoPen);
-    for (int y = 0; y < height(); y += 6) {
-        for (int x = 0; x < width(); x += 6) {
-            const quint32 seed =
-                static_cast<quint32>((x + 5) * 73856093u ^ (y + 3) * 19349663u);
-            const int alpha = light ? 1 + static_cast<int>(seed % 2u) : 2 + static_cast<int>(seed % 4u);
-            painter.setBrush(light ? QColor(0, 0, 0, alpha) : QColor(255, 255, 255, alpha));
-            painter.drawRect(x, y, 1, 1);
+    if (review::studio()) painter.fillRect(rect(), QColor("#17191d"));
+    // The menus and window controls are asymmetric. Use the actual gap and
+    // move off center only when necessary to keep the active file readable.
+    const int left = (!_p->btnHelp->isHidden() ? _p->btnHelp->geometry().right() :
+                      !_p->logoLabel->isHidden() ? _p->logoLabel->geometry().right() : 52) + 14;
+    const int right = _p->focus->x() - 14;
+    const int available = right - left;
+    _p->titleRect = {};
+    if (!_p->title.isEmpty() && available >= 32) {
+        painter.setFont(review::font(15, QFont::DemiBold));
+        const QFontMetrics fm(painter.font());
+        const int badge = available >= fm.horizontalAdvance(_p->title) + 28 ? 28 : 0;
+        const QString title = fm.elidedText(_p->title, Qt::ElideMiddle, available - badge);
+        const int total = badge + fm.horizontalAdvance(title);
+        const int start = qBound(left, (width() - total) / 2, qMax(left, right - total));
+        _p->titleRect = QRect(start, (height() - 32) / 2, total, 32);
+        painter.save();
+        painter.setClipRect(QRect(left, 0, available, height()));
+        if (badge) {
+            const QColor color = review::studio() ? review::secondary() :
+                review::mix(review::text(), review::bar(), 20);
+            review::draw(painter, Glyph::Layers, QRectF(start, (height() - 19) / 2., 19, 19), color);
         }
+        painter.setPen(review::text());
+        painter.drawText(QRect(start + badge, 0, total - badge + 2, height()),
+                         Qt::AlignVCenter | Qt::AlignLeft, title);
+        painter.restore();
     }
+    painter.setPen(review::border());
+    painter.drawLine(_p->left->x()-8,19,_p->left->x()-8,height()-19);
 
     auto drawWindowGlyph = [&](QPushButton* button, int type, bool danger = false) {
         if (!button) {
@@ -387,7 +323,7 @@ void TopBar::paintEvent(QPaintEvent* event)
 
         const QRect r = button->geometry();
         const bool hover = button->underMouse();
-        const QColor textColor = themeColor("cgplay.textColor", QColor(kText));
+        const QColor textColor = review::text();
         const QColor color = danger ? textColor : (hover ? textColor.lighter(115) : textColor);
         QPen pen(color);
         pen.setWidthF(1.35);
@@ -436,7 +372,7 @@ void TopBar::paintEvent(QPaintEvent* event)
     drawWindowGlyph(_p->btnMax, 1);
     drawWindowGlyph(_p->btnClose, 2, true);
 
-    painter.setPen(QPen(light ? QColor(border.red(), border.green(), border.blue(), 170) : QColor(255, 255, 255, 14), 1));
+    painter.setPen(review::border());
     painter.drawLine(0, height() - 1, width(), height() - 1);
     QWidget::paintEvent(event);
 }

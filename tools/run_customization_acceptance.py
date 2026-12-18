@@ -314,7 +314,7 @@ class Acceptance:
         self.check("button style radius applied", bool(targets) and all("border-radius:6px" in item.get("styleSheet", "") for item in targets), targets)
         self.check("button style disabled state applied", bool(targets) and all("QToolButton:disabled" in item.get("styleSheet", "") for item in targets), targets)
 
-        custom = [{"id": "custom.capture_annotate", "name": "截图并批注", "icon": "camera-plus", "group": "自定义按键", "commands": ["codex.captureFrame", "annotation.create"]}]
+        custom = [{"id": "custom.capture_annotate", "name": "截图并批注", "icon": "camera-plus", "group": "自定义按键", "commands": ["view.captureFrame", "annotation.create"]}]
         reg_set(f"{REG_PATH}\\toolbar", "customButtons", json.dumps(custom, ensure_ascii=False, separators=(",", ":")))
         data = self.dump("custom_button")
         buttons = data.get("customization", {}).get("customButtons", [])

@@ -1,17 +1,20 @@
 """R03/R06/R10/R11/R14 targeted current-source runtime regressions."""
+import os
+from pathlib import Path
 import subprocess
 import unittest
 from tests.native_review_probe import build_and_run
 from tests.test_review_metadata_repairs import ROOT,function
 from tests.product_object_probe import build_object_probe
-OUT=ROOT/'tests/artifacts/fix_review_20261101/stage29'
+OUT=Path(os.environ.get('CGPLAY_PLAYBACK_TEST_ARTIFACT', ROOT/'tests/artifacts/fix_review_20261101/stage29'))
+TOOLS=Path(os.environ.get('CGPLAY_TEST_PLAYER_DIR', ROOT/'build_win_full/bin/Release'))
 FLAGS=subprocess.CREATE_NO_WINDOW
 
 def fixture_video():
-    media=OUT/'media';media.mkdir(exist_ok=True)
+    media=OUT/'media';media.mkdir(parents=True,exist_ok=True)
     path=media/'120fps.mp4'
     if not path.is_file():
-        p=subprocess.run([str(ROOT/'build_win_full/bin/Release/ffmpeg.exe'),'-v','error','-y','-f','lavfi','-i','testsrc2=size=160x90:rate=120','-t','8','-c:v','libx264','-preset','ultrafast',str(path)],capture_output=True,creationflags=FLAGS,timeout=30)
+        p=subprocess.run([str(TOOLS/'ffmpeg.exe'),'-v','error','-y','-f','lavfi','-i','testsrc2=size=160x90:rate=120','-t','8','-c:v','libx264','-preset','ultrafast',str(path)],capture_output=True,creationflags=FLAGS,timeout=30)
         if p.returncode:raise AssertionError(p.stderr.decode(errors='replace'))
     return path
 
@@ -47,8 +50,75 @@ FUNCTIONS
 int main(int argc,char**argv){QCoreApplication app(argc,argv);QDir dir(QString::fromUtf8(argv[1]));tools=QString::fromUtf8(argv[2]);cache=dir.filePath("cache.mp4");QFile::remove(cache);QString media=QString::fromUtf8(argv[3]);JobOutcome outcomes[2];std::thread a([&]{JobContext c(30000);outcomes[0]=ensureAv1Cache(c,media);});std::thread b([&]{JobContext c(30000);outcomes[1]=ensureAv1Cache(c,media);});a.join();b.join();JobContext verify;QJsonObject result{{"bothConcurrentRequestsSucceed",outcomes[0].succeeded()&&outcomes[1].succeeded()},{"cachePlayable",hasUsableVideoStream(verify,locateBundledTool("ffprobe.exe"),cache)},{"noPrivateTempsRemain",dir.entryList({"*.tmp.mp4"},QDir::Files).isEmpty()}};QFile f(cache);f.open(QIODevice::ReadOnly);QByteArray before=f.readAll();f.close();JobContext reuse;auto reused=ensureAv1Cache(reuse,media);f.open(QIODevice::ReadOnly);result["reusePreservesCache"]=reused.succeeded()&&before==f.readAll();f.close();
 QString validCache=cache;cache=dir.filePath("cancel.mp4");QLockFile blocker(cache+".lock");bool locked=blocker.tryLock();JobContext cancel(30000);JobOutcome canceled;std::thread waiter([&]{canceled=ensureAv1Cache(cancel,media);});QThread::msleep(200);cancel.cancel();waiter.join();blocker.unlock();result["waitingRequestCanCancel"]=locked&&canceled.state==JobState::Canceled&&!QFileInfo::exists(cache);return finish(result);}
 '''
-    tools=ROOT/'build_win_full/bin/Release'
-    build_and_run(OUT/'cache',main.replace('FUNCTIONS',funcs),['src/common/jobs/JobSystem.cpp'],arguments=[tools,fixture_video()])
+    build_and_run(OUT/'cache',main.replace('FUNCTIONS',funcs),['src/common/jobs/JobSystem.cpp'],arguments=[TOOLS,fixture_video()])
+
+ def test_concurrent_png_mov_cache(self):
+    media=OUT/'media'/'png.mov'
+    media.parent.mkdir(parents=True,exist_ok=True)
+    subprocess.run([TOOLS/'ffmpeg.exe','-hide_banner','-v','error','-y','-f','lavfi','-i',
+                    'testsrc2=size=320x180:rate=24:duration=2','-an','-c:v','png','-pix_fmt','rgb24',media],
+                   capture_output=True,creationflags=FLAGS,timeout=30,check=True)
+    text=(ROOT/'src/core/playback/PlaybackController.cpp').read_text(encoding='utf-8-sig')
+    funcs='\n'.join(function(text,s) for s in ('bool hasUsableVideoStream(','QString uniqueTranscodeTempPath(',
+        'bool isPngEncodedMov(', 'JobOutcome ensurePngMovCache('))
+    main=r'''
+#include "common/jobs/JobSystem.h"
+#include <QDebug>
+#include <QLockFile>
+#include <QThread>
+#include <QUuid>
+#include <atomic>
+#include <thread>
+using namespace cgplay;
+QString tools, cache;
+QString locateBundledTool(const QString& name) { return QDir(tools).filePath(name); }
+QString pngMovCachePath(const QString&) { return cache; }
+std::atomic_int conversions{0};
+FUNCTIONS
+int main(int argc, char** argv) {
+    QCoreApplication app(argc, argv);
+    qInstallMessageHandler([](QtMsgType, const QMessageLogContext&, const QString& msg) {
+        if (msg.contains("Transcoding PNG MOV for playback:")) ++conversions;
+    });
+    QDir dir(app.arguments()[1]);
+    tools = app.arguments()[2];
+    const auto media = app.arguments()[3];
+    const auto token = QUuid::createUuid().toString(QUuid::Id128);
+    cache = dir.filePath(token + ".mov");
+    JobOutcome outcomes[3];
+    std::thread threads[3];
+    for (int i = 0; i < 3; ++i) threads[i] = std::thread([&, i] {
+        JobContext c(30000);
+        outcomes[i] = ensurePngMovCache(c, media, true);
+    });
+    for (auto& thread : threads) thread.join();
+    JobContext verify(30000);
+    QJsonObject result{
+        {"allRequestsSucceeded", outcomes[0].succeeded() && outcomes[1].succeeded() && outcomes[2].succeeded()},
+        {"cachePlayable", hasUsableVideoStream(verify, locateBundledTool("ffprobe.exe"), cache)},
+        {"warmReuse", ensurePngMovCache(verify, media, false).succeeded()},
+        {"singleConversion", conversions == 1}};
+    cache = dir.filePath(token + "-blocked.mov");
+    QLockFile blocker(cache + ".lock");
+    const bool locked = blocker.tryLock();
+    JobContext cancel(30000);
+    JobOutcome stopped;
+    std::thread waiter([&] { stopped = ensurePngMovCache(cancel, media, true); });
+    QThread::msleep(80);
+    cancel.cancel();
+    waiter.join();
+    blocker.unlock();
+    result["cancelBeforePublication"] = locked && stopped.state == JobState::Canceled &&
+        !QFileInfo::exists(cache) && conversions == 1;
+    result["noTemporaryFiles"] = dir.entryList({token + "*.tmp.mov", token + "*.lock"}, QDir::Files).isEmpty();
+    cache = dir.filePath(token + "/missing/cache.mov");
+    JobContext inaccessible(2000);
+    const auto bad = ensurePngMovCache(inaccessible, media, true);
+    result["unwritableCacheFailsImmediately"] = bad.errorCode == "cache-lock" && !inaccessible.hasTimedOut();
+    return finish(result);
+}
+'''
+    build_and_run(OUT/'png_cache',main.replace('FUNCTIONS',funcs),['src/common/jobs/JobSystem.cpp'],arguments=[TOOLS,media])
 
  def test_recording_failed_prepare_cleanup(self):
     main=(ROOT/'tests/review_repair_probes/recording_cleanup.cpp').read_text(encoding='utf-8')

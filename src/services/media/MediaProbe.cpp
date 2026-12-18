@@ -7,6 +7,9 @@
 
 #include <QCoreApplication>
 #include <QCache>
+#include <QHash>
+#include <QScopeGuard>
+#include <QWaitCondition>
 #include <QDateTime>
 #include <QDir>
 #include <QFileInfo>
@@ -22,6 +25,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <memory>
 
 namespace cgplay {
 
@@ -31,16 +35,20 @@ namespace {
 // Never cache image sequences (their directory contents can change independently).
 QMutex videoProbeCacheMutex;
 QCache<QString, MediaInfo> videoProbeCache(128);
+struct ActiveProbe {
+    QWaitCondition finished;
+    QString error;
+};
+QHash<QString, std::shared_ptr<ActiveProbe>> activeVideoProbes;
 
 QString videoProbeCacheKey(const QFileInfo& file)
 {
     if (!file.isFile()) return {};
     const QString canonical = file.canonicalFilePath();
     return QStringLiteral("%1|%2|%3|%4")
-        .arg(canonical.isEmpty() ? file.absoluteFilePath() : canonical)
-        .arg(file.size())
-        .arg(file.lastModified().toMSecsSinceEpoch())
-        .arg(file.birthTime().toMSecsSinceEpoch());
+        .arg(canonical.isEmpty() ? file.absoluteFilePath() : canonical,
+             QString::number(file.size()), QString::number(file.lastModified().toMSecsSinceEpoch()),
+             QString::number(file.birthTime().toMSecsSinceEpoch()));
 }
 
 bool fileHasSubtitleSuffix(const QString& path)
@@ -333,13 +341,15 @@ double MediaProbe::parseFpsRatio(const QString& value)
     if (parts.size() == 2) {
         const double numerator = parts[0].toDouble(&okA);
         const double denominator = parts[1].toDouble(&okB);
-        if (okA && okB && numerator > 0.0 && denominator > 0.0) {
-            return numerator / denominator;
+        if (okA && okB && std::isfinite(numerator) && std::isfinite(denominator) &&
+            numerator > 0.0 && denominator > 0.0) {
+            const double rate = numerator / denominator;
+            return std::isfinite(rate) ? rate : 0.0;
         }
     }
 
     const double fps = trimmed.toDouble(&okA);
-    return okA && fps > 0.0 ? fps : 0.0;
+    return okA && std::isfinite(fps) && fps > 0.0 ? fps : 0.0;
 }
 
 static void probeVideo(const QString& path, MediaInfo& info, JobContext* job)
@@ -370,6 +380,7 @@ static void probeVideo(const QString& path, MediaInfo& info, JobContext* job)
             info.error = QStringLiteral("Media probe timed out");
         } else {
             info.error = QString::fromUtf8(process.standardError).trimmed();
+            if (info.error.isEmpty()) info.error = QStringLiteral("Media probe failed");
         }
         return;
     }
@@ -392,7 +403,8 @@ static void probeVideo(const QString& path, MediaInfo& info, JobContext* job)
         }
         if (value.isDouble()) {
             const double numeric = value.toDouble();
-            return std::isfinite(numeric) && numeric > 0.0
+            return std::isfinite(numeric) && numeric > 0.0 &&
+                numeric < static_cast<double>(std::numeric_limits<qint64>::max())
                 ? static_cast<qint64>(numeric)
                 : qint64(0);
         }
@@ -506,7 +518,7 @@ MediaInfo MediaProbe::probe(const QString& path, double fpsOverride, JobContext*
     MediaInfo info;
     info.path = path;
     const QFileInfo fileInfo(path);
-    info.exists = fileInfo.exists();
+    info.exists = fileInfo.isFile();
     info.name = displayNameForPath(path);
     info.extension = fileInfo.suffix().toLower();
     info.formatLabel = formatLabelForPath(path);
@@ -523,21 +535,61 @@ MediaInfo MediaProbe::probe(const QString& path, double fpsOverride, JobContext*
             info.error = QStringLiteral("Media probe canceled or timed out");
             return info;
         }
-        const QString key = videoProbeCacheKey(fileInfo);
-        bool cached = false;
+        QString key = videoProbeCacheKey(fileInfo);
+        bool needsProbe = true;
+        std::shared_ptr<ActiveProbe> owner;
         if (!key.isEmpty()) {
             QMutexLocker lock(&videoProbeCacheMutex);
-            if (const auto* entry = videoProbeCache.object(key)) {
+            // Opening a playlist entry and building its thumbnail can request
+            // the same source concurrently. Share the raw probe, never a
+            // caller's sequence rate or subtitle sidecars. Each waiter keeps
+            // its own cancellation deadline and unrelated files run in parallel.
+            while (const auto active = activeVideoProbes.value(key)) {
+                active->finished.wait(&videoProbeCacheMutex, 25);
+                if (job && job->shouldStop()) {
+                    info.error = QStringLiteral("Media probe canceled or timed out");
+                    return info;
+                }
+                if (activeVideoProbes.value(key) != active) {
+                    lock.unlock();
+                    const auto currentKey = videoProbeCacheKey(QFileInfo(path));
+                    lock.relock();
+                    // Only callers which joined this exact request see its
+                    // error. A later independent open always retries.
+                    if (currentKey == key && !active->error.isEmpty()) {
+                        info.error = active->error;
+                        break;
+                    }
+                    key = currentKey;
+                }
+            }
+            if (!info.error.isEmpty()) {
+                needsProbe = false;
+            } else if (const auto* entry = videoProbeCache.object(key)) {
                 info = *entry;
                 // Preserve the caller's path/alias and display identity.
                 info.path = path;
                 info.name = displayNameForPath(path);
                 info.extension = fileInfo.suffix().toLower();
                 info.containerFormat = info.extension;
-                cached = true;
+                needsProbe = false;
+            } else if (!key.isEmpty()) {
+                owner = std::make_shared<ActiveProbe>();
+                activeVideoProbes.insert(key, owner);
             }
         }
-        if (!cached) {
+        if (needsProbe) {
+            const auto release = qScopeGuard([&] {
+                if (!owner) return;
+                QMutexLocker lock(&videoProbeCacheMutex);
+                if ((!job || !job->shouldStop()) &&
+                    info.error != QStringLiteral("Media probe timed out") &&
+                    info.error != QStringLiteral("Media probe canceled")) {
+                    owner->error = info.error;
+                }
+                activeVideoProbes.remove(key);
+                owner->finished.wakeAll();
+            });
             probeVideo(path, info, job);
             // A failed, canceled or concurrently replaced file must be retried.
             if (!key.isEmpty() && info.error.isEmpty() && info.hasRealDimensions &&
@@ -556,7 +608,7 @@ MediaInfo MediaProbe::probe(const QString& path, double fpsOverride, JobContext*
         probeStill(path, info);
     }
 
-    if (fpsOverride > 0.0) {
+    if (std::isfinite(fpsOverride) && fpsOverride > 0.0) {
         info.fps = fpsOverride;
         info.hasRealFps = true;
     } else if (info.fps <= 0.0) {

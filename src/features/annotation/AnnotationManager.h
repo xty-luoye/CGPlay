@@ -12,7 +12,6 @@
 #include <QJsonObject>
 #include <functional>
 #include <QPair>
-#include <QVariant>
 #include <QHash>
 
 namespace cgplay {
@@ -79,23 +78,24 @@ public:
 
 Q_SIGNALS:
     void dataChanged();
+    void selectionChanged(const QString& id);
 
 private:
     void _rebuildFrameLookupCache() const;
-    void _notify();
-    void _pushUndo(const QString& opType, const QVariant& data);
+    void _notify(bool edited = true);
 
     QVector<AnnotationItem> _annotations;
     std::function<void()>   _onChanged;
     QString _selectedAnnotationId;
     int _currentTool = 0;
-    QColor _currentToolColor = QColor(255, 0, 0);
+    QColor _currentToolColor = QColor(255, 152, 73);
 
     // Undo stack
-    struct UndoEntry {
-        QString  opType;    // "add", "remove", "update"
-        QVariant data;      // depends on opType
-    };
+    enum class Edit { Add, Remove, Update };
+    struct IndexedItem { qsizetype index; AnnotationItem item; };
+    struct UndoEntry { Edit edit; QVector<IndexedItem> items; };
+    void _pushUndo(UndoEntry entry);
+    bool _applyHistory(bool redo);
     QVector<UndoEntry> _undoStack;
     QVector<UndoEntry> _redoStack;
     mutable QHash<int, QVector<AnnotationItem>> _annotationsByFrameCache;

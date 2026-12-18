@@ -290,6 +290,7 @@ function Find-NsisCompiler {
 
 function Copy-ReleaseFiles([string]$SourceDir, [string]$DestinationDir) {
     $excludedFiles = @(
+        "Qt6WebEngineCore.dll", "Qt6WebEngineWidgets.dll", "Qt6WebChannel.dll", "QtWebEngineProcess.exe",
         ".ffmpeg_ok",
         "1annotated_output.mp4",
         "1annotated_output.mp4.annotations.json",
@@ -328,6 +329,13 @@ function Copy-ReleaseDirectories([string]$SourceDir, [string]$DestinationDir) {
         }
     }
 
+    # An incremental Release tree can contain files from the retired workbench.
+    foreach ($relative in @("plugins\CGPlayCodexPlugin.dll", "resources\icudtl.dat", "translations\qtwebengine_locales")) {
+        Remove-PathIfExists (Join-Path $DestinationDir $relative)
+    }
+    Get-ChildItem -LiteralPath (Join-Path $DestinationDir "resources") -Filter "qtwebengine*" -File |
+        ForEach-Object { Remove-PathIfExists $_.FullName }
+
     $disabledPluginsDir = Join-Path $DestinationDir "plugins\disabled"
     if (Test-Path -LiteralPath $disabledPluginsDir) {
         Remove-PathIfExists $disabledPluginsDir
@@ -355,12 +363,7 @@ function Validate-StagedPackage(
         (Join-Path $AppRoot "CGPlay.exe"),
         (Join-Path $AppRoot "CGPlayQuickLook.exe"),
         (Join-Path $AppRoot "CGPlayThumbnailProvider.dll"),
-        (Join-Path $AppRoot "Qt6WebEngineCore.dll"),
-        (Join-Path $AppRoot "QtWebEngineProcess.exe"),
         (Join-Path $AppRoot "plugins"),
-        (Join-Path $AppRoot "plugins\CGPlayCodexPlugin.dll"),
-        (Join-Path $AppRoot "resources\icudtl.dat"),
-        (Join-Path $AppRoot "resources\qtwebengine_resources.pak"),
         (Join-Path $AppRoot "tools\cgplay\export\export_engine.py"),
         (Join-Path $AppRoot "tools\cgplay\export\compare_engine.py"),
         (Join-Path $AppRoot "tools\cgplay\export\recording_finalize.py"),

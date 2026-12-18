@@ -1,4 +1,6 @@
 #include "PlaybackBar.h"
+#include "../../common/theme/ReviewStyle.h"
+#include <QGridLayout>
 #include "CommandPresentation.h"
 
 #include "playback/api/IPlaybackService.h"
@@ -22,24 +24,26 @@
 
 namespace cgplay {
 
-static const char* kBg = "rgba(15,20,26,0.90)";
-static const char* kBorder = "rgba(255,255,255,0.12)";
-static const char* kAccent = "#FF8A3D";
-static const char* kText = "#D8DEE7";
-static const char* kSec = "#BEC8D5";
-
+using review::Glyph;
 namespace {
 
-QColor themeColor(const char* propertyName, const QColor& fallback)
+// A configured foreground can be indistinguishable from the composited
+// button surface. Keep it when readable, otherwise use the higher contrast.
+QColor playForeground(const QColor& surface, const QColor& requested)
 {
-    if (!qApp) return fallback;
-    const QColor value(qApp->property(propertyName).toString());
-    return value.isValid() ? value : fallback;
-}
-
-bool lightTheme()
-{
-    return qApp && qApp->property("cgplay.themeMode").toString().compare(QStringLiteral("light"), Qt::CaseInsensitive) == 0;
+    const auto luminance = [](const QColor& c) {
+        const auto linear = [](double v) {
+            return v <= 0.04045 ? v / 12.92 : std::pow((v + 0.055) / 1.055, 2.4);
+        };
+        return 0.2126 * linear(c.redF()) + 0.7152 * linear(c.greenF()) + 0.0722 * linear(c.blueF());
+    };
+    const double bg = luminance(surface);
+    const double fg = luminance(requested);
+    if (requested.alpha() == 255 && (qMax(bg, fg) + 0.05) >= 4.5 * (qMin(bg, fg) + 0.05))
+        return requested;
+    const double blackContrast = (bg + 0.05) / 0.05;
+    const double whiteContrast = 1.05 / (bg + 0.05);
+    return blackContrast > whiteContrast ? QColor(Qt::black) : QColor(Qt::white);
 }
 
 QString normalizeTranslationMode(const QString& modeId)
@@ -63,13 +67,6 @@ QString speedLabel(double multiplier)
 {
     return QStringLiteral("%1x").arg(multiplier, 0, 'f', multiplier < 1.0 ? 2 : 1);
 }
-
-enum class MediaGlyph {
-    Prev,
-    Play,
-    Pause,
-    Next,
-};
 
 class VolumePopupWidget final : public QWidget
 {
@@ -147,131 +144,61 @@ private:
     }
 };
 
-QIcon makeGlyphIcon(MediaGlyph glyph, const QColor& baseColor)
-{
-    auto render = [&](const QColor& color) {
-        QPixmap px(30, 30);
-        px.fill(Qt::transparent);
-        QPainter p(&px);
-        p.setRenderHint(QPainter::Antialiasing, true);
-        p.setPen(Qt::NoPen);
-        p.setBrush(color);
-
-        if (glyph == MediaGlyph::Play) {
-            QPainterPath path;
-            path.moveTo(8.5, 6.0);
-            path.lineTo(23.0, 15.0);
-            path.lineTo(8.5, 24.0);
-            path.closeSubpath();
-            p.drawPath(path);
-        } else if (glyph == MediaGlyph::Pause) {
-            p.drawRoundedRect(QRectF(7.6, 6.4, 5.8, 17.2), 1.7, 1.7);
-            p.drawRoundedRect(QRectF(16.6, 6.4, 5.8, 17.2), 1.7, 1.7);
-        } else if (glyph == MediaGlyph::Prev) {
-            QPainterPath pathA;
-            pathA.moveTo(12.0, 7.0);
-            pathA.lineTo(5.0, 14.0);
-            pathA.lineTo(12.0, 21.0);
-            pathA.closeSubpath();
-            QPainterPath pathB;
-            pathB.moveTo(21.0, 7.0);
-            pathB.lineTo(14.0, 14.0);
-            pathB.lineTo(21.0, 21.0);
-            pathB.closeSubpath();
-            p.drawPath(pathA);
-            p.drawPath(pathB);
-        } else if (glyph == MediaGlyph::Next) {
-            QPainterPath pathA;
-            pathA.moveTo(7.0, 7.0);
-            pathA.lineTo(14.0, 14.0);
-            pathA.lineTo(7.0, 21.0);
-            pathA.closeSubpath();
-            QPainterPath pathB;
-            pathB.moveTo(16.0, 7.0);
-            pathB.lineTo(23.0, 14.0);
-            pathB.lineTo(16.0, 21.0);
-            pathB.closeSubpath();
-            p.drawPath(pathA);
-            p.drawPath(pathB);
-        }
-        return px;
-    };
-
-    QIcon icon;
-    icon.addPixmap(render(baseColor), QIcon::Normal, QIcon::Off);
-    icon.addPixmap(render(QColor("#FFFFFF")), QIcon::Active, QIcon::Off);
-    icon.addPixmap(render(QColor("#FFFFFF")), QIcon::Selected, QIcon::Off);
-    icon.addPixmap(render(QColor("#FFFFFF")), QIcon::Normal, QIcon::On);
-    return icon;
-}
-
-QPixmap renderVolumeIcon(bool muted)
-{
-    QPixmap px(24, 24);
-    px.fill(Qt::transparent);
-    QPainter painter(&px);
-    painter.setRenderHint(QPainter::Antialiasing, true);
-    painter.setPen(QPen(QColor("#F4F7FB"), 1.8, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
-    painter.setBrush(QColor("#F4F7FB"));
-    painter.drawRoundedRect(QRectF(3.5, 9.0, 4.0, 6.0), 1.0, 1.0);
-    QPainterPath speaker;
-    speaker.moveTo(7.0, 9.0);
-    speaker.lineTo(12.0, 5.5);
-    speaker.lineTo(12.0, 18.5);
-    speaker.lineTo(7.0, 15.0);
-    speaker.closeSubpath();
-    painter.drawPath(speaker);
-    if (muted) {
-        painter.setPen(QPen(QColor("#FF5B64"), 2.8, Qt::SolidLine, Qt::RoundCap));
-        painter.drawLine(QPointF(14.5, 8.0), QPointF(20.5, 16.0));
-        painter.drawLine(QPointF(20.5, 8.0), QPointF(14.5, 16.0));
-    } else {
-        painter.setBrush(Qt::NoBrush);
-        painter.setPen(QPen(QColor("#F4F7FB"), 1.7, Qt::SolidLine, Qt::RoundCap));
-        painter.drawArc(QRectF(11.5, 7.5, 6.0, 9.0), -55 * 16, 110 * 16);
-        painter.drawArc(QRectF(11.0, 5.0, 10.0, 14.0), -50 * 16, 100 * 16);
-    }
-    return px;
-}
-
-QIcon playStateIcon(bool playing, const QColor& color = QColor("#FFF8F1"))
-{
-    return makeGlyphIcon(playing ? MediaGlyph::Pause : MediaGlyph::Play, color);
-}
-
 } // namespace
 
 PlaybackBar::PlaybackBar(std::shared_ptr<IPlaybackService> playback, QWidget* parent)
     : QWidget(parent)
     , _playback(std::move(playback))
 {
-    setFixedHeight(54);
-
-    auto* layout = new QHBoxLayout(this);
-    layout->setContentsMargins(14, 6, 14, 7);
-    layout->setSpacing(6);
-    layout->setAlignment(Qt::AlignVCenter);
+    setFixedHeight(70);
+    auto* layout = new QGridLayout(this);
+    layout->setContentsMargins(21, 0, 21, 0);
+    layout->setHorizontalSpacing(10);
+    _readout = new QHBoxLayout;
+    _readout->setSpacing(12);
+    auto* transport = new QHBoxLayout;
+    transport->setSpacing(24);
+    auto* controls = new QHBoxLayout;
+    controls->setSpacing(10);
+    layout->addLayout(_readout,0,0,Qt::AlignLeft|Qt::AlignVCenter);
+    layout->addLayout(transport,0,1,Qt::AlignCenter);
+    layout->addLayout(controls,0,2,Qt::AlignRight|Qt::AlignVCenter);
+    layout->setColumnStretch(0,1);
+    layout->setColumnStretch(2,1);
+    _first = _makeBtn({}, QStringLiteral("跳到开头"), 38);
+    _first->setObjectName(QStringLiteral("PlaybackBarGotoStart"));
+    _first->setProperty("commandId",QStringLiteral("playback.gotoStart"));
+    _last = _makeBtn({}, QStringLiteral("跳到结尾"), 38);
+    _last->setObjectName(QStringLiteral("PlaybackBarGotoEnd"));
+    _last->setProperty("commandId",QStringLiteral("playback.gotoEnd"));
+    connect(_first, &QToolButton::clicked, this, [this] { if (_playback) _playback->gotoStart(); });
+    connect(_last, &QToolButton::clicked, this, [this] { if (_playback) _playback->gotoEnd(); });
+    transport->addWidget(_first);
 
     _btnPrev = _makeBtn(QString(), QString::fromUtf8("后退"), 30);
-    _btnPrev->setIcon(makeGlyphIcon(MediaGlyph::Prev, QColor("#F3F7FC")));
-    _btnPrev->setIconSize(QSize(18, 18));
     _btnPrev->setObjectName(QStringLiteral("PlaybackBarPreviousFrame"));
     _btnPrev->setProperty("commandId", QStringLiteral("playback.previousFrame"));
-    layout->addWidget(_btnPrev);
+    transport->addWidget(_btnPrev);
 
     _btnPlay = _makeBtn(QString(), QString::fromUtf8("播放 / 暂停"), 36, true);
-    _btnPlay->setIcon(playStateIcon(false));
-    _btnPlay->setIconSize(QSize(22, 22));
     _btnPlay->setObjectName(QStringLiteral("PlaybackBarPlayToggle"));
     _btnPlay->setProperty("commandId", QStringLiteral("playback.toggle"));
-    layout->addWidget(_btnPlay);
+    _btnPlay->installEventFilter(this);
+    const auto refreshPress = [this] {
+        if (_playPressedColor != (_btnPlay->underMouse() ? _playHoverColor : _playColor))
+            _refreshPlayGlyph();
+    };
+    // Keep visual state on the button. The host disconnects the bar's
+    // action handlers when routing clicks through the command dispatcher.
+    connect(_btnPlay, &QToolButton::pressed, _btnPlay, refreshPress);
+    connect(_btnPlay, &QToolButton::released, _btnPlay, refreshPress);
+    transport->addWidget(_btnPlay);
 
     _btnNext = _makeBtn(QString(), QString::fromUtf8("前进"), 30);
-    _btnNext->setIcon(makeGlyphIcon(MediaGlyph::Next, QColor("#F3F7FC")));
-    _btnNext->setIconSize(QSize(18, 18));
     _btnNext->setObjectName(QStringLiteral("PlaybackBarNextFrame"));
     _btnNext->setProperty("commandId", QStringLiteral("playback.nextFrame"));
-    layout->addWidget(_btnNext);
+    transport->addWidget(_btnNext);
+    transport->addWidget(_last);
 
     _btnNavigationStep = _makeBtn(QString(), QStringLiteral("快进 / 后退步长"), 32);
     _btnNavigationStep->setObjectName(QStringLiteral("PlaybackBarNavigationStep"));
@@ -298,10 +225,9 @@ PlaybackBar::PlaybackBar(std::shared_ptr<IPlaybackService> playback, QWidget* pa
         }
     }
     _btnNavigationStep->setMenu(navigationMenu);
-    layout->addWidget(_btnNavigationStep);
+    _btnNavigationStep->hide();
     _refreshNavigationStep();
 
-    layout->addStretch();
 
     _lblFrame = new QToolButton(this);
     _lblFrame->setObjectName(QStringLiteral("PlaybackBarTimeDisplay"));
@@ -309,25 +235,11 @@ PlaybackBar::PlaybackBar(std::shared_ptr<IPlaybackService> playback, QWidget* pa
     _lblFrame->setFocusPolicy(Qt::NoFocus);
     _lblFrame->setCursor(Qt::PointingHandCursor);
     _lblFrame->setToolButtonStyle(Qt::ToolButtonTextOnly);
-    _lblFrame->setMinimumWidth(132);
-    _lblFrame->setStyleSheet(QString(
-        "QToolButton{color:%1;background:rgba(9,13,18,0.60);border:1px solid rgba(255,138,61,0.38);"
-        "border-radius:7px;padding:5px 16px;font-size:12px;font-family:'Consolas','Segoe UI';font-weight:800;letter-spacing:0.25px;}")
-        .arg(kAccent));
-    layout->addWidget(_lblFrame);
+    _lblFrame->setMinimumSize(154,38);
+    _readout->addWidget(_lblFrame);
     connect(_lblFrame, &QToolButton::clicked, this, [this] { setDisplaySeconds(!_displaySeconds); });
     _refreshTimeDisplay();
 
-    layout->addStretch();
-
-    _lblFPS = new QLabel("24 FPS", this);
-    _lblFPS->setAlignment(Qt::AlignCenter);
-    _lblFPS->setMinimumWidth(60);
-    _lblFPS->setStyleSheet(QString(
-        "QLabel{color:%1;background:rgba(17,23,30,0.66);border:1px solid rgba(255,255,255,0.10);"
-        "border-radius:7px;padding:4px 9px;font-size:10px;font-weight:650;}")
-        .arg(kSec));
-    layout->addWidget(_lblFPS);
 
     _btnTranslation = _makeBtn(QString::fromUtf8("译"), QString::fromUtf8("启动翻译"), 30);
     _btnTranslation->setObjectName(QStringLiteral("PlaybackBarTranslationToggle"));
@@ -335,7 +247,7 @@ PlaybackBar::PlaybackBar(std::shared_ptr<IPlaybackService> playback, QWidget* pa
     _btnTranslation->setFixedSize(40, 32);
     _btnTranslation->setCheckable(true);
     _btnTranslation->setToolButtonStyle(Qt::ToolButtonTextOnly);
-    layout->addWidget(_btnTranslation);
+    _btnTranslation->hide();
     connect(_btnTranslation, &QToolButton::toggled, this, &PlaybackBar::translationVisibilityToggled);
 
     _btnTranslationMode = _makeBtn(QString(), QString::fromUtf8(u8"翻译模式"), 30);
@@ -371,7 +283,7 @@ PlaybackBar::PlaybackBar(std::shared_ptr<IPlaybackService> playback, QWidget* pa
         Q_EMIT translationModeChanged(_translationMode);
     });
     _btnTranslationMode->setMenu(modeMenu);
-    layout->addWidget(_btnTranslationMode);
+    _btnTranslationMode->hide();
     _updateTranslationModeButton();
 
     _btnSpeed = _makeBtn(speedLabel(_playback ? _playback->speedMultiplier() : 1.0), QStringLiteral("播放倍速"), 48);
@@ -393,22 +305,16 @@ PlaybackBar::PlaybackBar(std::shared_ptr<IPlaybackService> playback, QWidget* pa
         });
     }
     _btnSpeed->setMenu(speedMenu);
-    layout->addWidget(_btnSpeed);
+    _btnSpeed->setFixedSize(63,36);
 
     _btnLoop = _makeBtn("LP", QString::fromUtf8("循环模式"), 30);
     _btnLoop->setFixedSize(40, 32);
-    for (QToolButton* compactTextButton : {_btnTranslation, _btnTranslationMode, _btnSpeed, _btnLoop}) {
-        compactTextButton->setStyleSheet(compactTextButton->styleSheet() + QStringLiteral(
-            "QToolButton{font-size:12px;font-weight:700;padding:0px 3px;}"));
-    }
     _btnLoop->setObjectName(QStringLiteral("PlaybackBarLoop"));
     _btnLoop->setProperty("commandId", QStringLiteral("playback.loop"));
-    layout->addWidget(_btnLoop);
+
 
     _btnMute = _makeBtn(QString(), QString::fromUtf8("静音"), 29);
     const bool initiallyMuted = _playback && _playback->isMuted();
-    _btnMute->setIcon(QIcon(renderVolumeIcon(initiallyMuted)));
-    _btnMute->setIconSize(QSize(18, 18));
     _btnMute->setObjectName(QStringLiteral("PlaybackBarMute"));
     _btnMute->setProperty("commandId", QStringLiteral("audio.openVolume"));
     _btnMute->setProperty("cgplay.preserveStateIcon", true);
@@ -416,7 +322,38 @@ PlaybackBar::PlaybackBar(std::shared_ptr<IPlaybackService> playback, QWidget* pa
     // represented by the popup action, so this button must not take on the
     // global checked/accent background.
     _btnMute->setCheckable(false);
-    layout->addWidget(_btnMute);
+    _more = _makeBtn({}, QStringLiteral("播放步长与字幕翻译"), 34);
+    _more->setObjectName(QStringLiteral("PlaybackBarMore"));
+    auto* menu = new QMenu(_more);
+    _more->setMenu(menu);
+    _more->setPopupMode(QToolButton::InstantPopup);
+    navigationMenu->setTitle(QStringLiteral("快进 / 后退步长"));
+    menu->addMenu(navigationMenu);
+    auto* toggle = menu->addAction(QStringLiteral("显示翻译字幕"));
+    toggle->setCheckable(true);
+    toggle->setObjectName(QStringLiteral("ReviewTranslationToggle"));
+    connect(toggle, &QAction::triggered, _btnTranslation, &QToolButton::click);
+    connect(menu, &QMenu::aboutToShow, this, [this,toggle,navigationMenu] {
+        toggle->setChecked(translationVisible());
+        navigationMenu->setTitle(QStringLiteral("快进 / 后退步长  ·  %1").arg(_btnNavigationStep->text()));
+    });
+    modeMenu->setTitle(QStringLiteral("翻译模式"));
+    menu->addMenu(modeMenu);
+    controls->addWidget(_more);
+    controls->addWidget(_btnLoop);
+    controls->addWidget(_btnSpeed);
+    controls->addWidget(_btnMute);
+    _inlineVolume = new SmoothVolumeSlider(this);
+    _inlineVolume->setObjectName(QStringLiteral("PlaybackBarInlineVolume"));
+    _inlineVolume->setAccessibleName(QStringLiteral("播放音量"));
+    _inlineVolume->setRange(0,1000);
+    _inlineVolume->setFixedSize(104,32);
+    controls->addWidget(_inlineVolume);
+    _expand = _makeBtn({},QStringLiteral("全屏"),36);
+    _expand->setObjectName(QStringLiteral("PlaybackBarFullscreen"));
+    _expand->setProperty("commandId",QStringLiteral("view.fullscreen"));
+    controls->addWidget(_expand);
+    connect(_expand, &QToolButton::clicked, this, &PlaybackBar::fullscreenRequested);
 
     auto* volumePopup = new VolumePopupWidget(this);
     volumePopup->setProperty("cgplay.commandPresentation.owner", QVariant::fromValue<QObject*>(this));
@@ -434,14 +371,15 @@ PlaybackBar::PlaybackBar(std::shared_ptr<IPlaybackService> playback, QWidget* pa
 
     _volSlider = new SmoothVolumeSlider(volumePopup);
     _volSlider->setRange(0, 1000);
-    _volSlider->setValue(1000);
+    _pendingVolumeValue = _playback ? qBound(0,qRound(_playback->getVolume()*1000.f),1000) : 1000;
+    _volSlider->setValue(_pendingVolumeValue);
+    _inlineVolume->setValue(_pendingVolumeValue);
+    volumeLabel->setText(QStringLiteral("%1%").arg(qRound(_pendingVolumeValue/10.)));
+    connect(_inlineVolume,&QSlider::valueChanged,_volSlider,&QSlider::setValue);
+    connect(_volSlider,&QSlider::valueChanged,_inlineVolume,&QSlider::setValue);
+    connect(_inlineVolume,&QSlider::sliderReleased,this,&PlaybackBar::_applyPendingVolume);
     _volSlider->setFixedWidth(150);
     _volSlider->setMinimumHeight(28);
-    _volSlider->setStyleSheet(QString(
-        "QSlider::groove:horizontal{background:rgba(255,255,255,36);height:3px;border-radius:2px;}"
-        "QSlider::handle:horizontal{background:qradialgradient(cx:0.35,cy:0.35,radius:0.8,fx:0.35,fy:0.35,stop:0 #F3F7FC,stop:1 rgba(255,255,255,102));width:14px;height:14px;margin:-6px 0;border-radius:7px;border:1px solid rgba(255,255,255,61);}"
-        "QSlider::sub-page:horizontal{background:qlineargradient(x1:0,y1:0,x2:1,y2:0,stop:0 rgba(255,140,50,230),stop:1 rgba(139,190,232,224));border-radius:2px;}")
-        .arg(kBorder, kAccent));
     volumeLayout->addWidget(_volSlider);
     volumeLayout->addWidget(volumeLabel);
     auto* mutePopupButton = new QToolButton(volumePopup);
@@ -482,10 +420,12 @@ PlaybackBar::PlaybackBar(std::shared_ptr<IPlaybackService> playback, QWidget* pa
         });
 
         connect(_playback->signalProxy(), &PlaybackServiceSignals::volumeChanged, this, [this, volumeLabel](float value) {
-            if (_volSlider->isSliderDown()) {
+            if (_volSlider->isSliderDown() || _inlineVolume->isSliderDown()) {
                 return;
             }
             _pendingVolumeValue = qBound(0, qRound(value * 1000.0f), 1000);
+            const QSignalBlocker block(_inlineVolume);
+            _inlineVolume->setValue(_pendingVolumeValue);
             volumeLabel->setText(QStringLiteral("%1%").arg(qRound(_pendingVolumeValue / 10.0)));
             if (_volSlider->value() != _pendingVolumeValue) {
                 _volSlider->blockSignals(true);
@@ -495,8 +435,7 @@ PlaybackBar::PlaybackBar(std::shared_ptr<IPlaybackService> playback, QWidget* pa
         });
 
         connect(_playback->signalProxy(), &PlaybackServiceSignals::muteChanged, this, [this](bool muted) {
-            const QIcon stateIcon(renderVolumeIcon(muted));
-            _btnMute->setIcon(stateIcon);
+            const QIcon stateIcon = review::icon(muted ? Glyph::Muted : Glyph::Speaker);
             _btnMute->setProperty("cgplay.originalIcon", QVariant::fromValue(stateIcon));
             _btnMute->setProperty("cgplay.lastStyledIconKey", QVariant());
             updateCommandPresentationState(_btnMute, QStringLiteral("打开音量控制"),
@@ -505,16 +444,7 @@ PlaybackBar::PlaybackBar(std::shared_ptr<IPlaybackService> playback, QWidget* pa
         connect(_playback->signalProxy(), &PlaybackServiceSignals::muteChanged, mutePopupButton, &QToolButton::setChecked);
 
         connect(_playback->signalProxy(), &PlaybackServiceSignals::currentFrameChanged, this, [this](int, int) {
-            double fps = _playback->fps();
-            if (fps <= 0.0) {
-                fps = 24.0;
-            }
-
             _refreshTimeDisplay();
-            const QString fpsText = QString("%1 FPS").arg(fps, 0, 'f', 0);
-            if (_lblFPS->text() != fpsText) {
-                _lblFPS->setText(fpsText);
-            }
         });
 
         connect(_btnLoop, &QToolButton::clicked, this, [this] {
@@ -528,9 +458,59 @@ PlaybackBar::PlaybackBar(std::shared_ptr<IPlaybackService> playback, QWidget* pa
     _refreshPlaybackOptions();
     updateCommandPresentationState(_btnMute, QStringLiteral("打开音量控制"),
         initiallyMuted ? QStringLiteral("当前已静音；单击打开音量") : QStringLiteral("单击打开音量"));
+    applyReviewStyle();
+    _updateResponsiveLayout();
 }
 
 PlaybackBar::~PlaybackBar() = default;
+
+void PlaybackBar::setProgressButton(QToolButton* progress)
+{
+    if (!progress || _progress) return;
+    _progress = progress;
+    _readout->addWidget(progress);
+    progress->setStyleSheet(review::flatButtons(15) + QStringLiteral(
+        "QToolButton{padding:0 10px 0 17px;border-radius:0;border-left:1px solid %1;}").arg(review::border().name()));
+    _updateResponsiveLayout();
+}
+
+void PlaybackBar::applyReviewStyle()
+{
+    for (auto* button : {_first,_last,_btnPrev,_btnNext,_btnLoop,_btnMute,_more,_expand,_btnSpeed}) {
+        button->setStyleSheet(review::flatButtons(15));
+        button->setIconSize(QSize(22,22));
+    }
+    _first->setIcon(review::icon(Glyph::SkipBack));
+    _last->setIcon(review::icon(Glyph::SkipNext));
+    _btnPrev->setIcon(review::icon(Glyph::Prev));
+    _btnNext->setIcon(review::icon(Glyph::Next));
+    _btnMute->setIcon(review::icon(_playback && _playback->isMuted()?Glyph::Muted:Glyph::Speaker));
+    _expand->setIcon(review::icon(Glyph::Expand));
+    _more->setIcon(review::icon(Glyph::More));
+    const auto accent = review::accent();
+    const auto hover = accent.lighter(113);
+    const auto pressed = accent.darker(112);
+    _btnPlay->setFixedSize(48, 48);
+    _btnPlay->setStyleSheet(QStringLiteral("QToolButton{background:%1;border:none;border-radius:24px;padding:0;}"
+        "QToolButton:hover{background:%2;} QToolButton:pressed{background:%3;}")
+        .arg(accent.name(), hover.name(), pressed.name()));
+    _btnPlay->setIconSize(QSize(28, 28));
+    _btnPlay->setToolButtonStyle(Qt::ToolButtonIconOnly);
+    _btnPlay->setText({});
+    setPlayButtonColors(accent, hover, pressed, review::onAccent());
+    _lblFrame->setStyleSheet(QStringLiteral("QToolButton{font:700 23px 'Consolas';color:%1;background:transparent;"
+        "border:none;padding:0;} QToolButton:hover{color:%2;}").arg(review::text().name(),review::accent().name()));
+    const QString volumeStyle = QStringLiteral(
+        "QSlider{background:transparent;border:none;padding:0;}"
+        "QSlider::groove:horizontal{background:%1;height:5px;border-radius:2px;}"
+        "QSlider::sub-page:horizontal{background:%2;border-radius:2px;}"
+        "QSlider::handle:horizontal{background:%2;width:14px;height:14px;margin:-5px 0;border-radius:7px;}")
+        .arg(review::mix(review::bar(),review::text(),22).name(),review::accent().name());
+    _inlineVolume->setStyleSheet(volumeStyle);
+    _volSlider->setStyleSheet(volumeStyle);
+    _refreshPlaybackOptions();
+    update();
+}
 
 int PlaybackBar::navigationStepFrames() const
 {
@@ -602,6 +582,8 @@ void PlaybackBar::_refreshPlaybackOptions()
         QStringLiteral("当前：%1").arg(speedLabel(multiplier)));
     _btnLoop->setText(mode == 0 ? "LP" : (mode == 1 ? "1" : "AB"));
     _btnLoop->setProperty("cgplay.originalText", _btnLoop->text());
+    _btnLoop->setIcon(review::icon(Glyph::Loop,mode==0 ? review::secondary() : review::accent()));
+    _btnLoop->setToolButtonStyle(mode==0 ? Qt::ToolButtonIconOnly : Qt::ToolButtonTextOnly);
     updateCommandPresentationState(_btnLoop, QStringLiteral("循环模式"),
         mode == 0 ? QStringLiteral("当前：循环播放") :
         (mode == 1 ? QStringLiteral("当前：单次播放") : QStringLiteral("当前：往返播放")));
@@ -615,13 +597,14 @@ void PlaybackBar::resizeEvent(QResizeEvent* event)
 
 void PlaybackBar::_updateResponsiveLayout()
 {
-    const int availableWidth = width();
-    if (_lblFPS) {
-        _lblFPS->setVisible(availableWidth >= 660);
-    }
-    if (_lblFrame) {
-        _lblFrame->setMinimumWidth(availableWidth < 580 ? 104 : 132);
-    }
+    const int w = width();
+    _inlineVolume->setVisible(w >= 1000);
+    _first->setVisible(w >= 760);
+    _last->setVisible(w >= 760);
+    if (_progress) _progress->setVisible(w >= 760);
+    _btnLoop->setVisible(w >= 660);
+    _expand->setVisible(w >= 600);
+    _lblFrame->setMinimumWidth(w < 700 ? 108 : 154);
 }
 
 void PlaybackBar::setTranslationVisible(bool visible)
@@ -665,16 +648,8 @@ QToolButton* PlaybackBar::_makeBtn(const QString& text, const QString& tip, int 
     button->setCursor(Qt::PointingHandCursor);
     button->setAutoRaise(false);
     button->setToolButtonStyle(Qt::ToolButtonIconOnly);
-    button->setStyleSheet(QString(
-        "QToolButton{color:%1;background:%2;border:1px solid %3;border-radius:7px;font-size:10px;font-weight:700;padding:0px;}"
-        "QToolButton:hover{background:%4;color:#FFFFFF;border-color:%5;}"
-        "QToolButton:pressed{background:rgba(255,140,50,0.30);color:#FFFFFF;border-color:%5;}"
-        "QToolButton:checked{background:rgba(255,140,50,0.30);color:#FFFFFF;border-color:%5;}")
-        .arg(accent ? "#FFF6EE" : "#F3F7FC")
-        .arg(accent ? "qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 rgba(157,86,30,1.0),stop:1 rgba(91,48,18,1.0))" : "qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 rgba(43,52,63,0.98),stop:1 rgba(25,32,41,0.98))")
-        .arg(accent ? "rgba(255,140,50,0.78)" : "rgba(255,255,255,0.18)")
-        .arg(accent ? "qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 rgba(178,99,38,1.0),stop:1 rgba(112,61,24,1.0))" : "rgba(48,58,70,1.0)")
-        .arg(kAccent));
+    button->setAccessibleName(tip);
+    Q_UNUSED(accent)
     return button;
 }
 
@@ -696,15 +671,45 @@ void PlaybackBar::_updateTranslationModeButton()
             : QString::fromUtf8(u8"快速播放：优先显示 quick 字幕，增强层逐句回退"));
 }
 
+void PlaybackBar::setPlayButtonColors(const QColor& background, const QColor& hover,
+                                      const QColor& pressed, const QColor& foreground)
+{
+    _playColor = playForeground(background, foreground);
+    _playHoverColor = playForeground(hover, foreground);
+    _playPressedColor = playForeground(pressed, foreground);
+    if (_btnPlay->toolButtonStyle() == Qt::ToolButtonTextOnly) {
+        _btnPlay->setStyleSheet(_btnPlay->styleSheet() +
+            QStringLiteral("QToolButton{color:%1;padding:0;} QToolButton:hover{color:%2;} QToolButton:pressed{color:%3;}")
+                .arg(_playColor.name(), _playHoverColor.name(), _playPressedColor.name()));
+    }
+    _refreshPlayGlyph();
+}
+
+bool PlaybackBar::eventFilter(QObject* watched, QEvent* event)
+{
+    if (watched == _btnPlay && _playHoverColor != _playColor &&
+        (event->type() == QEvent::Enter || event->type() == QEvent::Leave))
+        _refreshPlayGlyph();
+    return QWidget::eventFilter(watched, event);
+}
+
+void PlaybackBar::_refreshPlayGlyph()
+{
+    if (_btnPlay->toolButtonStyle() == Qt::ToolButtonTextOnly) {
+        _btnPlay->setText(_playing ? QStringLiteral("暂停") : QStringLiteral("播放"));
+        return;
+    }
+    const QColor color = _btnPlay->isDown() ? _playPressedColor :
+        _btnPlay->underMouse() ? _playHoverColor : _playColor;
+    const auto icon = review::icon(_playing ? Glyph::Pause : Glyph::Play, color, _btnPlay->iconSize().width());
+    _btnPlay->setIcon(icon);
+}
+
 void PlaybackBar::_onStateChanged(int state)
 {
-    const bool playing = state != 0;
-    updateCommandPresentationState(_btnPlay, playing ? QStringLiteral("暂停") : QStringLiteral("播放"));
-    QColor iconColor = themeColor("cgplay.accentColor", QColor("#FFF8F1"));
-    const QColor configured(_btnPlay ? _btnPlay->property("cgplay.buttonIconColor").toString() : QString());
-    if (configured.isValid()) iconColor = configured;
-    _btnPlay->setIcon(playStateIcon(playing, iconColor));
-    _btnPlay->setIconSize(QSize(playing ? 24 : 22, playing ? 24 : 22));
+    _playing = state != 0;
+    updateCommandPresentationState(_btnPlay, _playing ? QStringLiteral("暂停") : QStringLiteral("播放"));
+    _refreshPlayGlyph();
 }
 
 void PlaybackBar::_queueVolumeValue(int sliderValue)
@@ -729,34 +734,10 @@ void PlaybackBar::_applyPendingVolume()
 
 void PlaybackBar::paintEvent(QPaintEvent*)
 {
-    QPainter painter(this);
-    const bool light = lightTheme();
-    QColor toolbar = themeColor("cgplay.toolbarColor", QColor(24, 31, 39));
-    QColor timeline = themeColor("cgplay.timelineColor", QColor(14, 19, 26));
-    const int toolbarOpacity = qApp
-        ? qBound(0, qApp->property("cgplay.toolbarOpacity").toInt(), 100)
-        : 92;
-    toolbar.setAlpha(qRound(toolbarOpacity * 255.0 / 100.0));
-    timeline.setAlpha(qRound(toolbarOpacity * 255.0 / 100.0));
-    const QColor accent = themeColor("cgplay.accentColor", QColor(0xFF, 0x8A, 0x3D));
-    const QColor border = themeColor("cgplay.borderColor", QColor(255, 255, 255, 24));
-    const QColor text = themeColor("cgplay.textColor", QColor(0xD8, 0xDE, 0xE7));
-    QLinearGradient glass(0, 0, 0, height());
-    glass.setColorAt(0.0, toolbar.lighter(light ? 105 : 108));
-    glass.setColorAt(0.52, toolbar);
-    glass.setColorAt(1.0, timeline);
-    painter.fillRect(rect(), glass);
-    if (!light) {
-        QLinearGradient warm(0, 0, width(), 0);
-        warm.setColorAt(0.0, QColor(accent.red(), accent.green(), accent.blue(), 10));
-        warm.setColorAt(0.35, QColor(accent.red(), accent.green(), accent.blue(), 2));
-        warm.setColorAt(1.0, QColor(accent.red(), accent.green(), accent.blue(), 7));
-        painter.fillRect(rect(), warm);
-    }
-    painter.setPen(QPen(light ? toolbar.darker(120) : QColor(border.red(), border.green(), border.blue(), 120), 1));
-    painter.drawLine(0, 0, width(), 0);
-    painter.setPen(QPen(light ? timeline.darker(115) : QColor(text.red(), text.green(), text.blue(), 42), 1));
-    painter.drawLine(0, height() - 1, width(), height() - 1);
+    QPainter p(this);
+    p.fillRect(rect(), review::track());
+    p.fillRect(0,0,width(),1,review::border());
+    p.fillRect(0,height()-1,width(),1,review::border());
 }
 
 } // namespace cgplay

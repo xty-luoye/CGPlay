@@ -1,13 +1,14 @@
-"""Draft test payload; apply to tests/test_annotation_card_timecode.py later.
-
-Compiles the real ReviewPanel in a hidden Qt harness. Does not run automatically.
-"""
+"""Check annotation card timecodes with the real ReviewPanel in offscreen Qt."""
 from pathlib import Path
 import json
 import os
 import re
 import subprocess
 import unittest
+if __package__:
+    from .native_probe_runtime import deploy_runtime
+else:
+    from native_probe_runtime import deploy_runtime
 
 ROOT = Path(__file__).resolve().parents[1]
 ARTIFACT = Path(os.environ.get('CGPLAY_SMALL_FIX_ARTIFACT_DIR', ROOT/'tests/artifacts/small_fixes_1_0_8'))/'annotation_cards'
@@ -118,10 +119,13 @@ class AnnotationCardTimecodeRuntime(unittest.TestCase):
             result = subprocess.run(args, capture_output=True, creationflags=NO_WINDOW, timeout=180)
             (ARTIFACT/(name+'.log')).write_bytes(result.stdout+result.stderr)
             self.assertEqual(result.returncode, 0, (result.stdout+result.stderr)[-5000:])
+        runner = build/'Release/card_rate_runner.exe'
+        deploy_runtime(runner, Path(qt))
         environment = os.environ.copy()
         environment['QT_QPA_PLATFORM'] = 'offscreen'
+        environment['QT_PLUGIN_PATH'] = str(Path(qt)/'plugins')
         environment['PATH'] = str(Path(qt)/'bin')+';'+environment.get('PATH','')
-        result = subprocess.run([str(build/'Release/card_rate_runner.exe'),str(ARTIFACT)],
+        result = subprocess.run([str(runner),str(ARTIFACT)],
             env=environment, capture_output=True, creationflags=NO_WINDOW, timeout=20)
         (ARTIFACT/'runtime.log').write_bytes(result.stdout+result.stderr)
         self.assertEqual(result.returncode, 0, (result.stdout+result.stderr)[-5000:])

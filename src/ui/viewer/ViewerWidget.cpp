@@ -1,5 +1,10 @@
 #include "playback/api/Timecode.h"
 #include "ViewerWidget.h"
+#include "../../common/theme/ReviewStyle.h"
+#include <QLineEdit>
+#include <QDoubleValidator>
+#include <QLocale>
+#include <QFontMetrics>
 
 #include "TlViewport.h"
 #include "common/theme/BackdropRenderer.h"
@@ -15,6 +20,7 @@
 #include <QFileInfo>
 #include <QHBoxLayout>
 #include <QLabel>
+#include <QKeyEvent>
 #include <QLinearGradient>
 #include <QMimeData>
 #include <QMenu>
@@ -104,192 +110,17 @@ void drawRuntimeBackdrop(QPainter& painter, const QRect& target, const QWidget* 
     drawApplicationBackdrop(painter, target, surface, options);
 }
 
-QString _toolButtonStyle()
+class ElidedLabel final : public QLabel
 {
-    const QColor panel = runtimeThemeColor("cgplay.toolbarColor", QColor(kButtonFill));
-    const QColor border = runtimeThemeColor("cgplay.borderColor", QColor(QStringLiteral("#4A5662")));
-    const QColor accent = runtimeThemeColor("cgplay.accentColor", QColor(kAccent));
-    const QColor text = runtimeThemeColor("cgplay.textColor", QColor(kText));
-    const QColor hover = blendThemeColor(accent, panel, 22);
-    const QColor pressed = blendThemeColor(accent, panel, 72);
-    const QColor accentText = contrastingThemeText(pressed);
-    return QStringLiteral(
-        "QToolButton {"
-        " color: %1;"
-        " background: %2;"
-        " border: 1px solid %3;"
-        " border-radius: 8px;"
-        " padding: 0;"
-        " font-size: 11px;"
-        " font-weight: 600;"
-        " }"
-        "QToolButton:hover {"
-        " background: %4;"
-        " color: %5;"
-        " border-color: %7;"
-        " }"
-        "QToolButton:pressed {"
-        " background: %6;"
-        " border-color: %7;"
-        " color: %8;"
-        " }"
-        "QToolButton:checked {"
-        " background: %6;"
-        " border-color: %7;"
-        " color: %8;"
-        " }")
-        .arg(colorCss(text), colorCss(panel), colorCss(border), colorCss(hover), colorCss(text), colorCss(pressed), colorCss(accent), colorCss(accentText));
-}
-
-QString _textToolButtonStyle()
-{
-    const QColor panel = runtimeThemeColor("cgplay.toolbarColor", QColor(kButtonFill));
-    const QColor border = runtimeThemeColor("cgplay.borderColor", QColor(QStringLiteral("#4A5662")));
-    const QColor accent = runtimeThemeColor("cgplay.accentColor", QColor(kAccent));
-    const QColor text = runtimeThemeColor("cgplay.textColor", QColor(kText));
-    const QColor hover = blendThemeColor(accent, panel, 22);
-    const QColor pressed = blendThemeColor(accent, panel, 72);
-    const QColor accentText = contrastingThemeText(pressed);
-    return QStringLiteral(
-        "QToolButton {"
-        " color: %1;"
-        " background: %2;"
-        " border: 1px solid %3;"
-        " border-radius: 8px;"
-        " padding: 0 5px;"
-        " font-size: 11px;"
-        " font-weight: 700;"
-        " }"
-        "QToolButton:hover {"
-        " background: %4;"
-        " color: %5;"
-        " border-color: %6;"
-        " }"
-        "QToolButton:pressed {"
-        " background: %7;"
-        " border-color: %6;"
-        " color: %8;"
-        " }"
-        "QToolButton:checked {"
-        " background: %7;"
-        " border-color: %6;"
-        " color: %8;"
-        " }"
-        "QToolButton:disabled {"
-        " color: %9;"
-        " background: %10;"
-        " border-color: %11;"
-        " }")
-        .arg(colorCss(text), colorCss(panel), colorCss(border), colorCss(hover), colorCss(text), colorCss(accent),
-             colorCss(pressed), colorCss(accentText), colorCss(blendThemeColor(text, panel, 60)),
-             colorCss(blendThemeColor(panel, QColor(Qt::black), 65)), colorCss(blendThemeColor(border, panel, 55)));
-}
-
-QIcon _glyphIcon(std::function<void(QPainter&, const QRectF&)> draw)
-{
-    auto make = [&](const QColor& color) {
-        QPixmap px(24, 24);
-        px.fill(Qt::transparent);
-        QPainter painter(&px);
-        painter.setRenderHint(QPainter::Antialiasing, true);
-        QPen pen(color);
-        pen.setWidthF(1.5);
-        pen.setCapStyle(Qt::RoundCap);
-        pen.setJoinStyle(Qt::RoundJoin);
-        painter.setPen(pen);
-        painter.setBrush(Qt::NoBrush);
-        draw(painter, QRectF(3, 3, 18, 18));
-        return px;
-    };
-
-    QIcon icon;
-    icon.addPixmap(make(QColor(kMutedText)), QIcon::Normal, QIcon::Off);
-    icon.addPixmap(make(QColor("#EEF3F8")), QIcon::Active, QIcon::Off);
-    icon.addPixmap(make(QColor(kAccent)), QIcon::Normal, QIcon::On);
-    icon.addPixmap(make(Qt::white), QIcon::Selected, QIcon::On);
-    return icon;
-}
-
-QIcon _fitIcon()
-{
-    return _glyphIcon([](QPainter& p, const QRectF& r) {
-        p.drawLine(QPointF(r.left()+2, r.top()+7), QPointF(r.left()+2, r.top()+2));
-        p.drawLine(QPointF(r.left()+2, r.top()+2), QPointF(r.left()+7, r.top()+2));
-        p.drawLine(QPointF(r.right()-2, r.top()+7), QPointF(r.right()-2, r.top()+2));
-        p.drawLine(QPointF(r.right()-2, r.top()+2), QPointF(r.right()-7, r.top()+2));
-        p.drawLine(QPointF(r.left()+2, r.bottom()-7), QPointF(r.left()+2, r.bottom()-2));
-        p.drawLine(QPointF(r.left()+2, r.bottom()-2), QPointF(r.left()+7, r.bottom()-2));
-        p.drawLine(QPointF(r.right()-2, r.bottom()-7), QPointF(r.right()-2, r.bottom()-2));
-        p.drawLine(QPointF(r.right()-2, r.bottom()-2), QPointF(r.right()-7, r.bottom()-2));
-    });
-}
-
-QIcon _oneToOneIcon()
-{
-    return _glyphIcon([](QPainter& p, const QRectF& r) {
-        p.drawLine(QPointF(r.left()+4, r.center().y()), QPointF(r.right()-4, r.center().y()));
-        p.drawEllipse(QPointF(r.left()+7, r.center().y()), 1.2, 1.2);
-        p.drawEllipse(QPointF(r.right()-7, r.center().y()), 1.2, 1.2);
-    });
-}
-
-QIcon _minusIcon()
-{
-    return _glyphIcon([](QPainter& p, const QRectF& r) {
-        p.drawLine(QPointF(r.left()+4, r.center().y()), QPointF(r.right()-4, r.center().y()));
-    });
-}
-
-QIcon _plusIcon()
-{
-    return _glyphIcon([](QPainter& p, const QRectF& r) {
-        p.drawLine(QPointF(r.left()+4, r.center().y()), QPointF(r.right()-4, r.center().y()));
-        p.drawLine(QPointF(r.center().x(), r.top()+4), QPointF(r.center().x(), r.bottom()-4));
-    });
-}
-
-QIcon _ocioIcon()
-{
-    return _glyphIcon([](QPainter& p, const QRectF& r) {
-        p.drawRoundedRect(QRectF(r.left()+3, r.top()+4, r.width()-6, r.height()-8), 3, 3);
-        p.drawLine(QPointF(r.left()+7, r.center().y()), QPointF(r.right()-7, r.center().y()));
-    });
-}
-
-QIcon _compareIcon()
-{
-    return _glyphIcon([](QPainter& p, const QRectF& r) {
-        p.drawLine(QPointF(r.left()+5, r.center().y()-4), QPointF(r.right()-5, r.center().y()-4));
-        p.drawLine(QPointF(r.left()+5, r.center().y()+4), QPointF(r.right()-5, r.center().y()+4));
-        p.drawLine(QPointF(r.left()+5, r.center().y()-7), QPointF(r.left()+5, r.center().y()-1));
-        p.drawLine(QPointF(r.right()-5, r.center().y()+1), QPointF(r.right()-5, r.center().y()+7));
-    });
-}
-
-QIcon _tileIcon()
-{
-    return _glyphIcon([](QPainter& p, const QRectF& r) {
-        const QRectF box(r.left()+4, r.top()+4, r.width()-8, r.height()-8);
-        p.drawRoundedRect(box, 2, 2);
-        p.drawLine(QPointF(box.center().x(), box.top()), QPointF(box.center().x(), box.bottom()));
-        p.drawLine(QPointF(box.left(), box.center().y()), QPointF(box.right(), box.center().y()));
-    });
-}
-
-QIcon _fullscreenIcon()
-{
-    return _glyphIcon([](QPainter& p, const QRectF& r) {
-        p.drawLine(QPointF(r.left()+4, r.top()+8), QPointF(r.left()+4, r.top()+4));
-        p.drawLine(QPointF(r.left()+4, r.top()+4), QPointF(r.left()+8, r.top()+4));
-        p.drawLine(QPointF(r.right()-4, r.top()+8), QPointF(r.right()-4, r.top()+4));
-        p.drawLine(QPointF(r.right()-4, r.top()+4), QPointF(r.right()-8, r.top()+4));
-        p.drawLine(QPointF(r.left()+4, r.bottom()-8), QPointF(r.left()+4, r.bottom()-4));
-        p.drawLine(QPointF(r.left()+4, r.bottom()-4), QPointF(r.left()+8, r.bottom()-4));
-        p.drawLine(QPointF(r.right()-4, r.bottom()-8), QPointF(r.right()-4, r.bottom()-4));
-        p.drawLine(QPointF(r.right()-4, r.bottom()-4), QPointF(r.right()-8, r.bottom()-4));
-    });
-}
-
+public:
+    using QLabel::QLabel;
+    void paintEvent(QPaintEvent*) override
+    {
+        QPainter p(this);
+        p.setPen(palette().color(foregroundRole()));
+        p.drawText(rect(),Qt::AlignLeft|Qt::AlignVCenter,fontMetrics().elidedText(text(),Qt::ElideMiddle,width()));
+    }
+};
 
 QToolButton* _makeButton(QWidget* parent, const QString& text, const QString& tooltip, bool checkable = false)
 {
@@ -299,7 +130,7 @@ QToolButton* _makeButton(QWidget* parent, const QString& text, const QString& to
     button->setCheckable(checkable);
     button->setCursor(Qt::PointingHandCursor);
     button->setAutoRaise(false);
-    button->setStyleSheet(_toolButtonStyle());
+    button->setStyleSheet(review::flatButtons());
     button->setFixedSize(32, 30);
     return button;
 }
@@ -312,7 +143,7 @@ QToolButton* _makeTextButton(QWidget* parent, const QString& text, const QString
     button->setCheckable(checkable);
     button->setCursor(Qt::PointingHandCursor);
     button->setAutoRaise(false);
-    button->setStyleSheet(_textToolButtonStyle());
+    button->setStyleSheet(review::flatButtons(15));
     int width = 40;
     if (text == QStringLiteral("Fit")) {
         width = 38;
@@ -337,7 +168,29 @@ struct ViewerWidget::Private
 
     QVBoxLayout* rootLayout = nullptr;
     QWidget* toolbar = nullptr;
-    QWidget* titleBar = nullptr;
+    QWidget* footer = nullptr;
+    QLabel* format = nullptr;
+    QLabel* status = nullptr;
+    QToolButton* showNotes = nullptr;
+    QToolButton* transform = nullptr;
+    QToolButton* zoomMenu = nullptr;
+    QLineEdit* exposure = nullptr;
+    QString mediaName;
+    QString transformText;
+    void refreshLabels()
+    {
+        if (!shotLabel || !transform || !zoomMenu) return;
+        const QString title=mediaName.isEmpty()?QStringLiteral("未打开媒体"):mediaName;
+        if (shotLabel->text()!=title) {
+            shotLabel->setText(title);
+            shotLabel->setToolTip(mediaName.toHtmlEscaped());
+        }
+        const int room = qMax(60,qMin(362,footer->width()-303));
+        transform->setFixedWidth(qMin(room,transform->fontMetrics().horizontalAdvance(transformText)+24));
+        transform->setText(transform->fontMetrics().elidedText(transformText,Qt::ElideMiddle,room-16));
+        transform->setToolTip(transformText+QStringLiteral("  ·  打开色彩设置"));
+        zoomMenu->setText(autoFit?QStringLiteral("适应  ﹀"):QStringLiteral("%1%  ﹀").arg(qRound(zoom*100.)));
+    }
     QLabel* shotLabel = nullptr;
     QLabel* zoomLabel = nullptr;
     QLabel* timecodeLabel = nullptr;
@@ -355,7 +208,6 @@ struct ViewerWidget::Private
     QToolButton* moreButton = nullptr;
     QFrame* zoomSeparator = nullptr;
     QFrame* colorSeparator = nullptr;
-    QFrame* compareSeparator = nullptr;
 
     TlViewport* viewport = nullptr;
     QWidget* overlay = nullptr;
@@ -398,6 +250,7 @@ ViewerWidget::ViewerWidget(
     _applyOcioOptions();
 
     connect(this, &ViewerWidget::zoomChanged, this, [this](double zoom) {
+        _p->refreshLabels();
         if (_p->zoomLabel) {
             _p->zoomLabel->setText(QStringLiteral("%1%").arg(static_cast<int>(zoom * 100.0 + 0.5)));
         }
@@ -460,32 +313,23 @@ void ViewerWidget::_applyRuntimeTheme()
     const auto applyStyle = [](QWidget* widget, const QString& css) {
         if (widget->styleSheet() != css) widget->setStyleSheet(css);
     };
-    const QColor toolbar = runtimeThemeColor("cgplay.toolbarColor", QColor(kButtonFill));
-    const QColor panel = runtimeThemeColor("cgplay.panelColor", toolbar);
-    const QColor viewer = runtimeThemeColor("cgplay.viewerColor", QColor(kViewerBg));
-    const QColor border = runtimeThemeColor("cgplay.borderColor", QColor(QStringLiteral("#303B47")));
-    const QColor text = runtimeThemeColor("cgplay.textColor", QColor(kText));
-    if (_p->toolbar) {
-        QColor toolbarSurface = toolbar;
-        toolbarSurface.setAlpha(qRound(
-            qBound(0, runtimeInt("cgplay.toolbarOpacity", 92), 100) * 255.0 / 100.0));
-        applyStyle(_p->toolbar, QStringLiteral("#viewerChrome{background:%1;border-bottom:1px solid %2;}")
-            .arg(colorCss(toolbarSurface), colorCss(border)));
-    }
-    if (_p->shotLabel) {
-        applyStyle(_p->shotLabel, QStringLiteral("color:%1;font-size:12px;font-weight:600;background:transparent;").arg(colorCss(text)));
-    }
-    if (auto* titleChip = findChild<QWidget*>(QStringLiteral("viewerTitleChip"))) {
-        applyStyle(titleChip, QStringLiteral("QWidget#viewerTitleChip{background:%1;border:1px solid %2;border-radius:8px;}")
-            .arg(colorCss(blendThemeColor(toolbar, viewer, 82)), colorCss(runtimeThemeColor("cgplay.accentColor", QColor(kAccent)))));
-    }
-    if (auto* closeGlyph = findChild<QLabel*>(QStringLiteral("viewerCloseGlyph"))) {
-        applyStyle(closeGlyph, QStringLiteral("color:%1;font-size:12px;font-weight:600;background:transparent;")
-            .arg(colorCss(runtimeThemeColor("cgplay.accentColor", QColor(kAccent)))));
-    }
-    if (_p->zoomLabel) {
-        applyStyle(_p->zoomLabel, QStringLiteral("color:%1;font-size:11px;font-weight:700;background:transparent;").arg(colorCss(text)));
-    }
+    const auto panel=review::panel(),text=review::text(),border=review::border();
+    const auto viewer=runtimeThemeColor("cgplay.viewerColor",QColor(kViewerBg));
+    if (!_p->toolbar || !_p->footer || !_p->showNotes) return;
+    applyStyle(_p->toolbar,QStringLiteral("#viewerChrome{background:%1;border:0;border-bottom:1px solid %2;}")
+               .arg(review::bar().name(),border.name()));
+    applyStyle(_p->footer,QStringLiteral("#ViewerDisplayStrip{background:%1;border:0;border-top:1px solid %2;}"
+            "QLabel{padding:0;background:transparent;font-size:14px;color:%3;}"
+            "QLineEdit#ViewerExposure{border:none;color:%4;font:600 14px 'Segoe UI';background:transparent;padding:0;}"
+            "QLineEdit#ViewerExposure:hover,QLineEdit#ViewerExposure:focus{background:%5;border-radius:4px;}")
+            .arg(review::studio()?QStringLiteral("#15181b"):review::bar().name(),border.name(),
+                 review::secondary().name(),text.name(),review::hover().name()));
+    applyStyle(_p->shotLabel,QStringLiteral("QLabel{color:%1;background:transparent;font:600 16px 'Segoe UI';}").arg(text.name()));
+    applyStyle(_p->format,QStringLiteral("QLabel{color:%1;background:transparent;border:1px solid %2;border-radius:5px;"
+            "font:600 12px 'Segoe UI';padding:0 6px;}").arg(review::secondary().name(),border.name()));
+    _p->fullscreenButton->setIcon(review::icon(review::Glyph::Expand));
+    _p->moreButton->setIcon(review::icon(review::Glyph::More));
+    _p->showNotes->setIcon(review::icon(_p->showNotes->isChecked()?review::Glyph::Eye:review::Glyph::HideEye));
     if (_p->timecodeLabel) {
         applyStyle(_p->timecodeLabel, QStringLiteral(
             "QLabel{color:%1;background:%2;border:1px solid %3;border-radius:8px;padding:6px 12px;font-family:Consolas,'Courier New',monospace;font-size:16px;font-weight:700;}")
@@ -496,8 +340,8 @@ void ViewerWidget::_applyRuntimeTheme()
     }
     for (auto* button : findChildren<QToolButton*>()) {
         if (button->property("cgplay.customStyleApplied").toBool()) continue;
-        const bool textButton = !button->text().isEmpty();
-        applyStyle(button, textButton ? _textToolButtonStyle() : _toolButtonStyle());
+        if (button==_p->transform) applyStyle(button,review::flatButtons(14));
+        else applyStyle(button,review::flatButtons(15)+QStringLiteral("QToolButton{font-weight:600;}"));
     }
     update();
     if (_p->viewport) _p->viewport->update();
@@ -532,6 +376,9 @@ void ViewerWidget::attachOverlay(QWidget* overlay)
         detachOverlay(_p->overlay);
     }
     _p->overlay = overlay;
+    // The provider calls show() after attach. Transfer the visibility
+    // preference to the new overlay too, including across plugin reload.
+    overlay->setProperty("cgplay.notesVisible",_p->showNotes->isChecked());
     overlay->setParent(_p->viewport);
     overlay->installEventFilter(this);
     requestOverlayRefresh();
@@ -617,61 +464,31 @@ void ViewerWidget::_setupUI()
 
     _p->toolbar = new QWidget(this);
     _p->toolbar->setObjectName(QStringLiteral("viewerChrome"));
-    _p->toolbar->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
-    _p->toolbar->setFixedHeight(76);
+    _p->toolbar->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+    _p->toolbar->setFixedHeight(52);
     _p->toolbar->setAttribute(Qt::WA_StyledBackground, true);
     _p->toolbar->setStyleSheet(QStringLiteral("#viewerChrome{background:%1;border-bottom:1px solid %2;}")
         .arg(colorCss(runtimeThemeColor("cgplay.toolbarColor", QColor(kButtonFill))),
              colorCss(runtimeThemeColor("cgplay.borderColor", QColor(QStringLiteral("#303B47"))))));
 
-    auto* chromeLayout = new QVBoxLayout(_p->toolbar);
-    chromeLayout->setContentsMargins(12, 4, 12, 5);
-    chromeLayout->setSpacing(3);
-
-    _p->titleBar = new QWidget(_p->toolbar);
-    _p->titleBar->setAttribute(Qt::WA_StyledBackground, true);
-    _p->titleBar->setStyleSheet(QStringLiteral("background:transparent;"));
-    auto* titleLayout = new QHBoxLayout(_p->titleBar);
-    titleLayout->setContentsMargins(0, 0, 0, 0);
-    titleLayout->setSpacing(0);
-
-    auto* titleChip = new QWidget(_p->titleBar);
-    titleChip->setObjectName(QStringLiteral("viewerTitleChip"));
-    titleChip->setFixedHeight(28);
-    titleChip->setAttribute(Qt::WA_StyledBackground, true);
-    titleChip->setStyleSheet(QStringLiteral("QWidget#viewerTitleChip{background:%1;border:1px solid %2;border-radius:8px;}")
-        .arg(colorCss(blendThemeColor(runtimeThemeColor("cgplay.toolbarColor", QColor(kButtonFill)),
-                                      runtimeThemeColor("cgplay.backgroundColor", QColor(kViewerBg)), 82)),
-             colorCss(runtimeThemeColor("cgplay.accentColor", QColor(kAccent)))));
-    auto* chipLayout = new QHBoxLayout(titleChip);
-    chipLayout->setContentsMargins(12, 0, 10, 0);
-    chipLayout->setSpacing(10);
-
-    _p->shotLabel = new QLabel(QStringLiteral("viewer"), titleChip);
-    _p->shotLabel->setStyleSheet(
-        QStringLiteral("color:%1;font-size:12px;font-weight:600;background:transparent;")
-            .arg(colorCss(runtimeThemeColor("cgplay.textColor", QColor(kText)))));
-    chipLayout->addWidget(_p->shotLabel);
-
-    auto* closeGlyph = new QLabel(QStringLiteral("x"), titleChip);
-    closeGlyph->setObjectName(QStringLiteral("viewerCloseGlyph"));
-    closeGlyph->setStyleSheet(
-        QStringLiteral("color:%1;font-size:12px;font-weight:600;background:transparent;")
-            .arg(colorCss(runtimeThemeColor("cgplay.accentColor", QColor(kAccent)))));
-    chipLayout->addWidget(closeGlyph);
-
-    titleLayout->addWidget(titleChip, 0, Qt::AlignLeft);
-    titleLayout->addStretch();
-    chromeLayout->addWidget(_p->titleBar);
-
-    auto* toolbarRow = new QWidget(_p->toolbar);
-    toolbarRow->setAttribute(Qt::WA_StyledBackground, true);
-    toolbarRow->setStyleSheet(QStringLiteral("background:transparent;"));
-    toolbarRow->setFixedHeight(34);
-    auto* toolbarLayout = new QHBoxLayout(toolbarRow);
-    toolbarLayout->setContentsMargins(0, 2, 0, 2);
-    toolbarLayout->setSpacing(7);
-    toolbarLayout->addStretch();
+    auto* toolbarRow=_p->toolbar;
+    auto* toolbarLayout=new QHBoxLayout(toolbarRow);
+    toolbarLayout->setContentsMargins(19,0,13,0);
+    toolbarLayout->setSpacing(8);
+    _p->shotLabel = new ElidedLabel(QStringLiteral("未打开媒体"),toolbarRow);
+    _p->shotLabel->setTextFormat(Qt::PlainText);
+    _p->shotLabel->setObjectName(QStringLiteral("ViewerFilename"));
+    _p->shotLabel->setSizePolicy(QSizePolicy::Fixed,QSizePolicy::Preferred);
+    _p->shotLabel->setMinimumWidth(25);
+    toolbarLayout->addWidget(_p->shotLabel);
+    _p->format=new QLabel(toolbarRow);
+    _p->format->setObjectName(QStringLiteral("ViewerFormat"));
+    _p->format->setFixedHeight(23);
+    _p->format->setSizePolicy(QSizePolicy::Fixed,QSizePolicy::Fixed);
+    _p->format->setAlignment(Qt::AlignCenter);
+    _p->format->hide();
+    toolbarLayout->addWidget(_p->format);
+    toolbarLayout->addStretch(1);
 
     _p->fitButton = _makeTextButton(_p->toolbar, QStringLiteral("Fit"), QString::fromUtf8("适配窗口 (F)"));
     _p->oneToOneButton = _makeTextButton(_p->toolbar, QStringLiteral("1:1"), QString::fromUtf8("1:1 原始比例 (1)"));
@@ -704,28 +521,46 @@ void ViewerWidget::_setupUI()
                          _p->lutButton, _p->ocioButton, _p->alphaButton, _p->compareButton,
                          _p->tileButton, _p->fullscreenButton})
         button->setAccessibleName(button->toolTip());
-    _p->zoomOutButton->setText(QString());
-    _p->zoomOutButton->setIcon(_minusIcon());
-    _p->zoomOutButton->setIconSize(QSize(18, 18));
-    _p->zoomInButton->setText(QString());
-    _p->zoomInButton->setIcon(_plusIcon());
-    _p->zoomInButton->setIconSize(QSize(18, 18));
-    _p->compareButton->setText(QString());
-    _p->compareButton->setIcon(_compareIcon());
-    _p->compareButton->setIconSize(QSize(18, 18));
-    _p->tileButton->setText(QString());
-    _p->tileButton->setIcon(_tileIcon());
-    _p->tileButton->setIconSize(QSize(18, 18));
-    _p->fullscreenButton->setText(QString());
-    _p->fullscreenButton->setIcon(_fullscreenIcon());
-    _p->fullscreenButton->setIconSize(QSize(18, 18));
-
-    _p->zoomLabel = new QLabel(QStringLiteral("100%"), toolbarRow);
-    _p->zoomLabel->setStyleSheet(QStringLiteral("color:%1;font-size:11px;font-weight:700;background:transparent;")
-                                     .arg(colorCss(runtimeThemeColor("cgplay.textColor", QColor(kText)))));
-    _p->zoomLabel->setAlignment(Qt::AlignCenter);
-    _p->zoomLabel->setFixedWidth(48);
-
+    _p->zoomLabel = new QLabel(QStringLiteral("100%"),toolbarRow);
+    _p->zoomLabel->hide();
+    _p->compareButton->setObjectName(QStringLiteral("ViewerReviewCompare"));
+    _p->compareButton->setText(QStringLiteral("A/B"));
+    _p->compareButton->setToolButtonStyle(Qt::ToolButtonTextOnly);
+    _p->compareButton->setFixedSize(44,34);
+    _p->fullscreenButton->setText({});
+    _p->fullscreenButton->setIconSize(QSize(21,21));
+    _p->fullscreenButton->setFixedSize(38,34);
+    _p->showNotes=_makeButton(toolbarRow,{},QStringLiteral("显示或隐藏画面批注"),true);
+    _p->showNotes->setObjectName(QStringLiteral("ViewerReviewVisibility"));
+    _p->showNotes->setAccessibleName(_p->showNotes->toolTip());
+    _p->showNotes->setIconSize(QSize(21,21));
+    _p->showNotes->setFixedSize(38,34);
+    _p->showNotes->setChecked(true);
+    connect(_p->showNotes,&QToolButton::toggled,this,[this](bool visible){
+        _p->showNotes->setIcon(review::icon(visible?review::Glyph::Eye:review::Glyph::HideEye));
+        if (_p->overlay) {
+            _p->overlay->setProperty("cgplay.notesVisible",visible);
+            _p->overlay->setVisible(visible);
+            if (visible) _refreshOverlayGeometry();
+        }
+        setFocus();
+    });
+    _p->zoomMenu=_makeTextButton(toolbarRow,QStringLiteral("适应"),QStringLiteral("适应画面或更改缩放"));
+    _p->zoomMenu->setObjectName(QStringLiteral("ViewerZoomMenu"));
+    _p->zoomMenu->setToolButtonStyle(Qt::ToolButtonTextOnly);
+    _p->zoomMenu->setFixedSize(85,34);
+    _p->zoomMenu->setPopupMode(QToolButton::InstantPopup);
+    auto* zoom = new QMenu(_p->zoomMenu);
+    _p->zoomMenu->setMenu(zoom);
+    for (auto* b:{_p->fitButton,_p->oneToOneButton,_p->zoomInButton,_p->zoomOutButton}) {
+        b->hide();
+        zoom->addAction(b->toolTip(),b,&QToolButton::click);
+    }
+    for (auto* b:{_p->tileButton,_p->alphaButton}) b->hide();
+    for (auto* b:{_p->lutButton,_p->ocioButton}) {
+        b->setFixedSize(b==_p->lutButton?48:60,34);
+        b->setToolButtonStyle(Qt::ToolButtonTextOnly);
+    }
     const auto addSeparator = [toolbarRow, toolbarLayout]() {
         auto* separator = new QFrame(toolbarRow);
         separator->setObjectName(QStringLiteral("viewerToolbarSeparator"));
@@ -737,22 +572,18 @@ void ViewerWidget::_setupUI()
         return separator;
     };
 
-    toolbarLayout->addWidget(_p->fitButton);
-    toolbarLayout->addWidget(_p->oneToOneButton);
-    toolbarLayout->addWidget(_p->zoomOutButton);
-    toolbarLayout->addWidget(_p->zoomInButton);
-    toolbarLayout->addWidget(_p->zoomLabel);
+    toolbarLayout->addWidget(_p->zoomMenu);
     _p->zoomSeparator = addSeparator();
+    toolbarLayout->addWidget(_p->compareButton);
     toolbarLayout->addWidget(_p->lutButton);
     toolbarLayout->addWidget(_p->ocioButton);
-    toolbarLayout->addWidget(_p->alphaButton);
     _p->colorSeparator = addSeparator();
-    toolbarLayout->addWidget(_p->compareButton);
-    toolbarLayout->addWidget(_p->tileButton);
-    _p->compareSeparator = addSeparator();
+    toolbarLayout->addWidget(_p->showNotes);
     toolbarLayout->addWidget(_p->fullscreenButton);
     _p->moreButton = _makeButton(_p->toolbar, QStringLiteral("..."), QStringLiteral("\u66f4\u591a\u64ad\u653e\u5668\u63a7\u5236"));
     _p->moreButton->setPopupMode(QToolButton::InstantPopup);
+    _p->moreButton->setText({});
+    _p->moreButton->setObjectName(QStringLiteral("ViewerMoreControls"));
     auto* moreMenu = new QMenu(_p->moreButton);
     auto* lutAction = moreMenu->addAction(QStringLiteral("LUT \u8bbe\u7f6e"));
     auto* ocioAction = moreMenu->addAction(QStringLiteral("OCIO"));
@@ -784,9 +615,56 @@ void ViewerWidget::_setupUI()
     _p->moreButton->hide();
     toolbarLayout->addWidget(_p->moreButton);
     toolbarLayout->addStretch();
-    chromeLayout->addWidget(toolbarRow);
+
 
     _p->rootLayout->addWidget(_p->toolbar, 0);
+    _p->footer=new QWidget(this);
+    _p->footer->setObjectName(QStringLiteral("ViewerDisplayStrip"));
+    _p->footer->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Fixed);
+    _p->footer->setFixedHeight(42);
+    _p->footer->setAttribute(Qt::WA_StyledBackground);
+    auto* strip=new QHBoxLayout(_p->footer);
+    strip->setContentsMargins(19,0,13,0);
+    strip->setSpacing(9);
+    _p->status=new QLabel(QStringLiteral("等待打开媒体"),_p->footer);
+    _p->status->setTextFormat(Qt::RichText);
+    _p->status->setObjectName(QStringLiteral("ViewerReviewState"));
+    strip->addWidget(_p->status);
+    strip->addStretch();
+    _p->transform=_makeTextButton(_p->footer,{},QStringLiteral("色彩管理"));
+    _p->transform->setObjectName(QStringLiteral("ViewerColorSpace"));
+    _p->transform->setToolButtonStyle(Qt::ToolButtonTextOnly);
+    _p->transform->setEnabled(bool(_p->ocio));
+    connect(_p->transform,&QToolButton::clicked,_p->lutButton,&QToolButton::click);
+    strip->addWidget(_p->transform);
+    auto* exposureIcon=new QLabel(_p->footer);
+    exposureIcon->setPixmap(review::icon(review::Glyph::Exposure).pixmap(QSize(17,17),devicePixelRatioF()));
+    strip->addWidget(exposureIcon);
+    auto* exposureLabel=new QLabel(QStringLiteral("曝光"),_p->footer);
+    exposureLabel->setObjectName(QStringLiteral("ViewerExposureLabel"));
+    strip->addWidget(exposureLabel);
+    _p->exposure=new QLineEdit(QStringLiteral("0.00"),_p->footer);
+    _p->exposure->setObjectName(QStringLiteral("ViewerExposure"));
+    _p->exposure->setAccessibleName(QStringLiteral("曝光补偿"));
+    _p->exposure->setToolTip(QStringLiteral("输入曝光补偿 (EV)，按 Enter 生效"));
+    auto* validator=new QDoubleValidator(-10.,10.,2,_p->exposure);
+    validator->setNotation(QDoubleValidator::StandardNotation);
+    validator->setLocale(QLocale::c());
+    _p->exposure->setValidator(validator);
+    _p->exposure->setFixedSize(56,30);
+    _p->exposure->setAlignment(Qt::AlignCenter);
+    _p->exposure->setEnabled(bool(_p->ocio));
+    _p->exposure->installEventFilter(this);
+    if (_p->ocio) connect(_p->exposure,&QLineEdit::returnPressed,this,[this]{
+        // Commit explicitly. Focus may already be on the native viewer or be
+        // temporarily held by a popup, in which case FocusOut need not fire.
+        _p->ocio->setExposure(_p->exposure->text().toFloat());
+        _p->exposure->setText(QString::number(_p->ocio->exposure(),'f',2));
+        setFocus(Qt::OtherFocusReason);
+    });
+    strip->addWidget(_p->exposure);
+    _p->rootLayout->addWidget(_p->footer);
+
 
     _p->timecodeLabel = new QLabel(QStringLiteral("00:00:00:00"), this);
     _p->timecodeLabel->setAttribute(Qt::WA_TransparentForMouseEvents);
@@ -813,15 +691,19 @@ void ViewerWidget::_setupUI()
 void ViewerWidget::_updateResponsiveChrome()
 {
     if (!_p) return;
-    const bool compact = width() > 0 && width() < 640;
-    for (auto* button : {_p->lutButton, _p->ocioButton, _p->alphaButton,
-                         _p->compareButton, _p->tileButton, _p->fullscreenButton}) {
-        if (button) button->setVisible(!compact);
-    }
-    for (auto* separator : {_p->zoomSeparator, _p->colorSeparator, _p->compareSeparator}) {
-        if (separator) separator->setVisible(!compact);
-    }
-    if (_p->moreButton) _p->moreButton->setVisible(compact);
+    const int w=width();
+    const bool compact=w<638;
+    for(auto* b:{_p->lutButton,_p->ocioButton,_p->compareButton}) b->setVisible(!compact);
+    _p->fullscreenButton->setVisible(w>=390);
+    _p->zoomSeparator->setVisible(!compact);
+    _p->colorSeparator->setVisible(!compact);
+    _p->moreButton->show();
+    _p->format->setVisible(!_p->format->text().isEmpty() && w>=530);
+    _p->shotLabel->setFixedWidth(qMax(20,qMin(qMax(32,w-(compact?271:526)),
+        _p->shotLabel->fontMetrics().horizontalAdvance(_p->shotLabel->text())+7)));
+    _p->transform->setVisible(w>=460);
+    _p->refreshLabels();
+    _p->toolbar->layout()->activate();
 }
 
 void ViewerWidget::_setupViewport()
@@ -840,7 +722,7 @@ void ViewerWidget::_setupViewport()
     _p->viewport->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
     _p->viewport->setMinimumSize(1, 1);
     _p->viewport->setStyleSheet(QStringLiteral("background:%1;").arg(kViewerBg));
-    _p->rootLayout->addWidget(_p->viewport, 1);
+    _p->rootLayout->insertWidget(1,_p->viewport,1);
     _p->viewport->installEventFilter(this);
 
     if (const auto player = _p->playback->player()) {
@@ -947,8 +829,11 @@ void ViewerWidget::_connectPlayback()
                 return;
             }
             const QFileInfo info(path);
-            _p->shotLabel->setText(info.fileName().isEmpty() ? QStringLiteral("viewer") : info.fileName());
-            _p->shotLabel->adjustSize();
+            _p->mediaName=info.fileName();
+            _p->format->setText(info.suffix().toUpper().left(8));
+            _p->status->setText(QStringLiteral("<span style='color:#84caba'>●</span>&nbsp;&nbsp; 正在审阅"));
+            _p->refreshLabels();
+            _updateResponsiveChrome();
         });
 
     connect(
@@ -1003,6 +888,18 @@ void ViewerWidget::_connectPlayback()
 
 void ViewerWidget::_applyOcioOptions()
 {
+    if (_p->ocio && _p->transform) {
+        QString input=_p->ocio->currentInput();
+        if (input.isEmpty()) input=QStringLiteral("自动");
+        QString display=_p->ocio->currentDisplay();
+        if (display.isEmpty()) display=_p->ocio->currentView();
+        _p->transformText=_p->ocio->isEnabled()
+            ? QStringLiteral("输入   %1    →    显示   %2").arg(input,display)
+            : QStringLiteral("原始色彩    ·    OCIO 关闭");
+        const QSignalBlocker blocked(_p->exposure);
+        _p->exposure->setText(QString::number(_p->ocio->exposure(),'f',2));
+        _p->refreshLabels();
+    }
     if (_p->ocioButton && _p->ocio) {
         const QSignalBlocker blocker(_p->ocioButton);
         _p->ocioButton->setChecked(_p->ocio->isEnabled());
@@ -1079,8 +976,11 @@ void ViewerWidget::clearMedia()
     _mediaW = 1920;
     _mediaH = 1080;
     if (_p->shotLabel) {
-        _p->shotLabel->setText(QStringLiteral("viewer"));
-        _p->shotLabel->adjustSize();
+        _p->mediaName.clear();
+        _p->format->clear();
+        _p->status->setText(QStringLiteral("等待打开媒体"));
+        _p->refreshLabels();
+        _updateResponsiveChrome();
     }
     if (_p->timecodeLabel) {
         _p->timecodeLabel->setText(QStringLiteral("00:00:00:00"));
@@ -1105,6 +1005,7 @@ void ViewerWidget::fitToWindow()
     }
     _p->viewport->setFrameView(true);
     _p->autoFit = true;
+    _p->refreshLabels();
     _refreshOverlayGeometry();
 }
 
@@ -1154,6 +1055,7 @@ void ViewerWidget::setChromeVisible(bool visible)
 {
     if (_p->toolbar) {
         _p->toolbar->setVisible(visible);
+        _p->footer->setVisible(visible);
     }
     _refreshOverlayGeometry();
 }
@@ -1314,6 +1216,28 @@ void ViewerWidget::mouseReleaseEvent(QMouseEvent* event)
 
 bool ViewerWidget::eventFilter(QObject* obj, QEvent* event)
 {
+    if (_p->exposure && obj==_p->exposure && _p->ocio) {
+        auto* edit=_p->exposure;
+        if (event->type()==QEvent::KeyPress) {
+            const int key=static_cast<QKeyEvent*>(event)->key();
+            if (key==Qt::Key_Escape) {
+                edit->setText(QString::number(_p->ocio->exposure(),'f',2));
+                edit->setModified(false);
+                setFocus();
+                return true;
+            }
+            if (key==Qt::Key_Up || key==Qt::Key_Down) {
+                _p->ocio->setExposure(_p->ocio->exposure()+(key==Qt::Key_Up?.1f:-.1f));
+                edit->setText(QString::number(_p->ocio->exposure(),'f',2));
+                return true;
+            }
+        }
+        if (event->type()==QEvent::FocusOut) {
+            if (edit->isModified() && edit->hasAcceptableInput())
+                _p->ocio->setExposure(edit->text().toFloat());
+            edit->setText(QString::number(_p->ocio->exposure(),'f',2));
+        }
+    }
     const bool watchingViewport = (obj == _p->viewport);
     const bool watchingOverlay = (obj == _p->overlay);
     if (!watchingViewport && !watchingOverlay) {

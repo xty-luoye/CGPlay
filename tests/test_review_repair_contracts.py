@@ -9,7 +9,7 @@ from pathlib import Path
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
-OUTPUT = ROOT / "tests/artifacts/fix_review_20261101/regression"
+OUTPUT = Path(os.environ.get("CGPLAY_REVIEW_ARTIFACTS", ROOT / "tests/artifacts/fix_review_20261101/regression"))
 QT = Path(os.environ.get("CGPLAY_TEST_QT", "E:/rjkf/CGPlay-deps/engine_migration_1_0_8/qt-6.11.3-msvc2022_64"))
 
 
@@ -32,7 +32,9 @@ def prepare():
     OUTPUT.mkdir(parents=True, exist_ok=True)
     directory = function("src/plugins/codex/CodexPluginSupport.cpp", "bool copyDirectoryTree(")
     download = function("src/services/component/DownloadService.cpp", "JobOutcome runBlockingDownloadJob(")
-    session = function("src/core/session/SessionManager.cpp", "bool SessionManager::save(").replace("SessionManager::save", "SessionHarness::save")
+    session = "\n".join(function("src/core/session/SessionManager.cpp", "bool SessionManager::" + name + "(")
+                        for name in ("save", "_completeSave")).replace("SessionManager::", "SessionHarness::")
+    is_still = function("src/services/media/MediaProbe.cpp", "bool MediaProbe::isStillImagePath(")
     json_export = function("src/features/annotation/ReviewExport.cpp", "bool ReviewExport::exportJson(")
     html_export = function("src/features/annotation/ReviewExport.cpp", "bool ReviewExport::exportHtml(")
     core = r'''#include <QApplication>
@@ -64,12 +66,18 @@ struct ControlledSaveFile : QSaveFile {
 };
 #define QSaveFile ControlledSaveFile
 #include "features/annotation/AnnotationStorage.cpp"
+#include "core/session/SessionFile.h"
+IS_STILL
 class ReviewExport { public: static bool exportJson(const QVector<AnnotationItem>&,const QString&);static bool exportHtml(const QVector<AnnotationItem>&,const QString&,const QString&);};
 JSON_EXPORT
 HTML_EXPORT
-struct QMessageBox {static void warning(void*,QString,QString){}};
 struct SessionHarness {
- bool _pendingRestore=false,dirty=true,_preserveRecovery=true,recovery=true;QString _sessionPath;void* _mainWindow=nullptr;int saved=0;
+ bool dirty=true,_preserveRecovery=true,recovery=true;QString _sessionPath;int saved=0;
+ quint64 _revision=1;QString _recoveryDirectory;
+ SessionHarness* _mainWindow=this;
+ SessionHarness* statusBar(){return this;}void showMessage(const QString&,int){}
+ void finishPendingSave(){}bool _canSnapshot()const{return true;}void _releaseFailedRecovery(){}
+ bool _completeSave(const QString&,quint64,const QString&);
  QJsonObject _serialize(){return QJsonObject{{"test",123}};}bool saveAs(){return false;}
  void _setDirty(bool value){dirty=value;}void clearRecovery(){recovery=false;}void sessionSaved(QString){++saved;}
  static QString tr(const char*s){return QString::fromUtf8(s);}bool save(const QString&);
@@ -94,7 +102,7 @@ QDir().mkpath(base+"/skill");put(base+"/skill/SKILL.md","skill");
 check(!copyDirectoryTree(base+"/skill",base+"/skill",&error)&&get(base+"/skill/SKILL.md")=="skill","skill_self_copy_rejected");
 check(!copyDirectoryTree(base+"/skill",base+"/skill/nested",&error)&&!QFileInfo::exists(base+"/skill/nested"),"skill_nested_copy_rejected_before_mutation");
 check(copyDirectoryTree(base+"/skill",base+"/other",&error)&&get(base+"/other/SKILL.md")=="skill","normal_skill_install");
-QVector<AnnotationItem> annotations(1);annotations[0].comment="original";QString storage=base+"/review.json";
+QVector<AnnotationItem> annotations(1);annotations[0].points.append({1.,2.});annotations[0].comment="original";QString storage=base+"/review.json";
 check(AnnotationStorage::save(annotations,storage),"annotation_normal_save");QByteArray original=get(storage);annotations[0].comment="changed";
 shortWrite=true;check(!AnnotationStorage::save(annotations,storage)&&get(storage)==original,"annotation_short_write_preserves_original");shortWrite=false;
 failCommit=true;check(!AnnotationStorage::save(annotations,storage)&&get(storage)==original,"annotation_failed_commit_preserves_original");failCommit=false;
@@ -114,7 +122,7 @@ check(!parentGuard&&cancellationObserved,"download_parent_destruction_cancels_wi
 auto bytes=QJsonDocument(QJsonObject{{"checks",checks},{"actualQtAndJobRunner",true},{"faultBoundary","QSaveFile short write and commit"}}).toJson();fwrite(bytes.constData(),1,bytes.size(),stdout);return 0;}
 '''
     for key, value in {"JSON_EXPORT": json_export, "HTML_EXPORT": html_export,
-                       "SESSION": session, "DIRECTORY": directory, "DOWNLOAD": download}.items():
+                       "IS_STILL": is_still, "SESSION": session, "DIRECTORY": directory, "DOWNLOAD": download}.items():
         core = core.replace(key, value)
     (OUTPUT / "core.cpp").write_text(core, encoding="utf-8")
     source = (ROOT / "src/plugins/codex/CodexAgentWorkspace.cpp").read_text(encoding="utf-8")
@@ -198,7 +206,7 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_AUTOMOC ON)
 find_package(Qt6 REQUIRED COMPONENTS Core Widgets Concurrent Network WebEngineWidgets)
 add_executable(core core.cpp "{ROOT.as_posix()}/src/common/jobs/JobSystem.cpp" "{ROOT.as_posix()}/src/common/jobs/JobSystem.h")
-target_include_directories(core PRIVATE "{ROOT.as_posix()}/src")
+target_include_directories(core PRIVATE "{ROOT.as_posix()}/src" "{ROOT.as_posix()}/src/features" "{ROOT.as_posix()}/src/services")
 target_compile_options(core PRIVATE /utf-8)
 target_link_libraries(core PRIVATE Qt6::Core Qt6::Widgets Qt6::Concurrent)
 add_executable(browser browser.cpp)
@@ -217,7 +225,9 @@ target_link_libraries(attachment PRIVATE Qt6::Core Qt6::Network)
 def main():
     prepare()
     run(["cmake", "-S", OUTPUT, "-B", OUTPUT / "build", "-G", "Visual Studio 17 2022", "-A", "x64", f"-DCMAKE_PREFIX_PATH={QT}"], "configure")
-    run(["cmake", "--build", OUTPUT / "build", "--config", "Release", "--parallel", "4"], "build")
+    core_only = os.environ.get("CGPLAY_REVIEW_CORE_ONLY") == "1"
+    targets = ["--target", "core"] if core_only else []
+    run(["cmake", "--build", OUTPUT / "build", "--config", "Release", "--parallel", "4", *targets], "build")
     target = OUTPUT / "build/Release"
     for dll in (QT / "bin").glob("*.dll"):
         if not dll.name.lower().endswith("d.dll"):
@@ -233,6 +243,9 @@ def main():
     fixture = OUTPUT / "fixture"
     fixture.mkdir(exist_ok=True)
     run([target / "core.exe", fixture], "core_result", env)
+    if core_only:
+        print("Native review and session fault-injection checks passed")
+        return
     run([target / "browser.exe", OUTPUT], "browser_result", env)
     run([target / "agent.exe", fixture], "agent_result", env)
     run([target / "attachment.exe", fixture], "attachment_result", env)

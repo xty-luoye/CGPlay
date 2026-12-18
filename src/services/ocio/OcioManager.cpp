@@ -332,12 +332,14 @@ QStringList OcioManager::availableViews(const QString& display) const
 // ─── Setters ─────────────────────────────────────────────────────────────────
 void OcioManager::setInput(const QString& cs)
 {
+    if (_p->input == cs) return;
     _p->input = cs;
     _rebuildOptions();
 }
 
 void OcioManager::setDisplay(const QString& disp)
 {
+    if (_p->display == disp) return;
     _p->display = disp;
     _rebuildOptions();
     Q_EMIT displayChanged(disp);
@@ -345,6 +347,7 @@ void OcioManager::setDisplay(const QString& disp)
 
 void OcioManager::setView(const QString& view)
 {
+    if (_p->view == view) return;
     _p->view = view;
     _rebuildOptions();
 }
@@ -352,14 +355,18 @@ void OcioManager::setView(const QString& view)
 void OcioManager::setExposure(float ev)
 {
     if (!std::isfinite(ev)) return;
-    _p->exposure = std::clamp(ev, -10.F, 10.F);
+    ev = std::clamp(ev, -10.F, 10.F);
+    if (_p->exposure == ev) return;
+    _p->exposure = ev;
     _rebuildOptions();
 }
 
 void OcioManager::setGamma(float g)
 {
     if (!std::isfinite(g)) return;
-    _p->gamma = std::clamp(g, .01F, 4.F);
+    g = std::clamp(g, .01F, 4.F);
+    if (_p->gamma == g) return;
+    _p->gamma = g;
     _rebuildOptions();
 }
 

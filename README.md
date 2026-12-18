@@ -2,16 +2,16 @@
 
 CGPlay 是面向 VFX、动画和合成审片流程的 Windows 播放器，使用 C++20、Qt 6、tlRender 和 Python 构建。项目开发目录曾使用 RVLite 名称，代码中仍保留部分命名。
 
-当前正式版为 **1.0.8.04**。已安装的用户可在应用内检查更新。
+当前正式版为 **1.0.9**。已安装的用户可在应用内检查更新。
 
-- [下载完整离线安装包](https://github.com/xty-luoye/CGPlay/releases/download/v1.0.8.04/CGPlay_Setup_1.0.8.04_full.exe)
-- [从 1.0.8.03 完整版升级](https://github.com/xty-luoye/CGPlay/releases/download/v1.0.8.04/CGPlay_Update_1.0.8.03_to_1.0.8.04_win64.zip)
-- [本版完整更新说明](docs/RELEASE_NOTES_1.0.8.04.md)
+- [下载完整离线安装包](https://github.com/xty-luoye/CGPlay/releases/download/v1.0.9/CGPlay_Setup_1.0.9_full.exe)
+- [从 1.0.8.04 完整版升级](https://github.com/xty-luoye/CGPlay/releases/download/v1.0.9/CGPlay_Update_1.0.8.04_to_1.0.9_win64.zip)
+- [本版完整更新说明](docs/RELEASE_NOTES_1.0.9.md)
 - [使用说明](docs/CGPlay_使用说明_1.0.7.md)
 - [构建说明与当前限制](docs/OFFICIAL_BUILD.md)
 - [贡献指南](CONTRIBUTING.md)
 
-1.0.8 默认在后台检查 GitHub 最新正式版，支持下载、校验和安装。1.0.7.11 及更早版本请先手动安装一次本版，再使用新的自动更新通道。
+从 1.0.8 开始，播放器默认在后台检查 GitHub 最新正式版，支持下载、校验和安装。1.0.7.11 及更早版本请先手动安装一次本版，再使用新的自动更新通道。
 
 ## 主要功能
 
@@ -23,9 +23,16 @@ CGPlay 是面向 VFX、动画和合成审片流程的 Windows 播放器，使用
 - 播放列表、OTIO 时间线导入导出和多窗口查看。
 - 字幕识别、OCR 与翻译；相关功能需要单独准备模型、运行环境或服务配置。
 - Windows QuickLook 预览、文件关联与视频缩略图。
-- 可选的 Codex 工作台集成；运行时、登录凭据和服务访问权限需自行配置，不包含在源码中。
 
 实际支持的媒体格式取决于 tlRender、FFmpeg、OpenImageIO 和编码器的构建配置。
+
+## 1.0.9 更新
+
+- 顶栏随镜头切换显示当前文件名，悬停可查看路径。底部状态栏在编码信息旁显示媒体码率。
+- 更新审片布局和播放控制。支持分素材保存批注、恢复 A/B 对比和在后台写入工程。
+- 打开失败时保留原有画面和编辑状态。重要工程请先备份，旧版本重存可能丢失新增字段。
+
+详见[1.0.9 更新说明](docs/RELEASE_NOTES_1.0.9.md)。
 
 ## 1.0.8 更新
 
@@ -39,7 +46,7 @@ CGPlay 是面向 VFX、动画和合成审片流程的 Windows 播放器，使用
 
 ## 构建状态
 
-当前支持的开发目标为 **Windows x64 + Visual Studio 2022 + Qt 6.11.3 / WebEngine 6.11.3**，Qt WebEngineWidgets 为必需组件。完整播放器需要 tlRender / feather-tk 及其原生依赖；当前依赖源码要求 CMake 3.31 或更新版本。
+当前支持的开发目标为 **Windows x64 + Visual Studio 2022 + Qt 6.11.3**。完整播放器需要 tlRender / feather-tk 及其原生依赖；当前依赖源码要求 CMake 3.31 或更新版本。
 
 **应用源码与第三方运行组件分别提供。** 本版已记录实际依赖版本、固定上游提交、完整源码及本地修改，提供匹配组件的构建脚本。尚未验证从独立干净系统重建官方安装包；请按[构建说明](docs/OFFICIAL_BUILD.md)和[依赖来源记录](docs/DEPENDENCY_SOURCES_1.0.8.md)配置经过匹配的依赖。
 

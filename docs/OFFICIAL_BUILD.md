@@ -1,6 +1,6 @@
 # Windows source build
 
-The 1.0.8 build layout is Windows x64, Visual Studio 2022, the matched Qt 6.11.3/WebEngine 6.11.3 MSVC kit, C++20, Release configuration, and `CGPLAY_USE_TLRENDER=ON`. The application source is published separately from the dependencies and bundled runtime files.
+The 1.0.9 build layout is Windows x64, Visual Studio 2022, the matched Qt 6.11.3 MSVC kit, C++20, Release configuration, and `CGPLAY_USE_TLRENDER=ON`. The application source is published separately from the dependencies and bundled runtime files.
 
 ## Current reproducibility status
 
@@ -12,7 +12,7 @@ The instructions below describe how to configure the project **when compatible, 
 
 - Windows x64, Visual Studio 2022 C++ tools and a Windows SDK.
 - CMake 3.31 or newer for the current tlRender/feather-tk source baseline, plus Git.
-- The complete matching Qt 6.11.3/WebEngine 6.11.3 kit for MSVC2022 x64, including Widgets, OpenGL, Concurrent, Network and **WebEngineWidgets**. WebEngine is required at configure time. Do not mix isolated Qt DLLs from different kits.
+- The complete matching Qt 6.11.3 kit for MSVC2022 x64, including Core, Gui, Widgets, OpenGL, OpenGLWidgets, Concurrent and Network. Do not mix isolated Qt DLLs from different kits.
 - Compatible tlRender and feather-tk headers, libraries and CMake package files. Their dependency installation must include FFmpeg development files, Freetype, minizip-ng, SDL2, Imath, nlohmann-json, OpenTimelineIO, OpenColorIO, OpenEXR, OpenImageIO and the image/compression libraries selected by the dependency build. Keep compiler, architecture and runtime-library settings consistent.
 - Python and its feature-specific packages are runtime requirements for video export and subtitle tools, not a replacement for the C++ dependencies.
 
@@ -46,7 +46,7 @@ The preset reads `CGPLAY_DEPENDENCY_PREFIX`, `QT_ROOT`, `TLRENDER_SOURCE_DIR`, `
 
 Use `CGPLAY_REQUIRE_RUNTIME=OFF` for source development without bundled binaries. This skips missing FFmpeg/Codex deployment with a warning; it does not provide those features at runtime. `CGPLAY_REQUIRE_RUNTIME=ON` remains the release preset default and requires the following files before configuration:
 
-Full 1.0.8 builds also require `CGPLAY_RECORDING_RUNTIME_DIR` to point to the separately built private recorder directory, containing `CGPlayRecorder.exe` and `runtime-manifest.json`. Set `CGPLAY_REQUIRE_RECORDING_RUNTIME=OFF` explicitly for development without this optional feature; a missing recorder is not a complete recording-enabled release. `CGPLAY_PYTHON_RUNTIME_DIR` can select an explicitly verified embedded Python directory for deployment, instead of using a previously staged package. Both paths accept environment variables or `-D` values and never cause OBS DLLs to be loaded into the player's Qt process.
+Full 1.0.9 builds also require `CGPLAY_RECORDING_RUNTIME_DIR` to point to the separately built private recorder directory, containing `CGPlayRecorder.exe` and `runtime-manifest.json`. Set `CGPLAY_REQUIRE_RECORDING_RUNTIME=OFF` explicitly for development without this optional feature; a missing recorder is not a complete recording-enabled release. `CGPLAY_PYTHON_RUNTIME_DIR` can select an explicitly verified embedded Python directory for deployment, instead of using a previously staged package. Both paths accept environment variables or `-D` values and never cause OBS DLLs to be loaded into the player's Qt process.
 
 ```text
 build_win_full/runtime/ffmpeg/ffmpeg.exe
@@ -84,10 +84,9 @@ Qt deployment is a separate step:
 ```powershell
 & "$env:QT_ROOT/bin/windeployqt.exe" build_win_full/bin/Release/CGPlay.exe --no-translations
 & "$env:QT_ROOT/bin/windeployqt.exe" build_win_full/bin/Release/CGPlayQuickLook.exe --no-translations
-& "$env:QT_ROOT/bin/windeployqt.exe" --dir build_win_full/bin/Release build_win_full/bin/Release/plugins/CGPlayCodexPlugin.dll --no-translations
 ```
 
-The Codex plugin imports Qt WebEngine. Deploying only the two application executables does not discover that plugin's WebEngine dependency; deploy it into the same application directory as shown above.
+Run `tools/validate_package_payload.ps1 -AppRoot <staged-directory> -PackageMode full` on the staged installation tree. The retired workbench plugin is excluded from 1.0.9.
 
 An installer also needs the complete Python runtime, export/subtitle dependencies, FFmpeg/Codex runtimes, the recorder, third-party licenses and the package validation described in `INSTALLER_BUILD.md`. Packaging defaults derive from the selected project; pass the exact qualified runtime paths when producing a release. The application source tree does not contain those runtime binaries and a source-only build is not a ready-to-distribute installer.
 

@@ -7,6 +7,7 @@
 #include <QObject>
 #include <QString>
 #include <memory>
+#include <functional>
 
 namespace cgplay {
 
@@ -38,6 +39,9 @@ public:
     void openFile(const QString& path, double sequenceFpsOverride, const QString& codecHint,
                   bool tryHardware = false);
     bool hardwareDecodeRequested() const;
+    // Non-owning connection context. It expires with this particular job.
+    const QObject* pendingConversion() const;
+    void cancelPendingOpen();
     void closeFile() override;
     QString currentPath() const override;
 
@@ -92,6 +96,12 @@ public Q_SLOTS:
 
     // ── Compare ────────────────────────────────────────────────────────────
     void setCompareFile(const QString& path) override;   // Set compare (B) file
+    // Prepare before changing A. The returned operation binds the validated
+    // timeline to the replacement player after it becomes ready.
+    std::function<bool()> prepareCompare(const QString& path, int timeMode = 0, double sequenceFps = 0.);
+    QString comparePath() const;
+    int compareTimeMode() const;
+    double compareSequenceFps() const;
     void clearCompare() override;                        // Clear compare
     bool hasCompare() const override;
     void setCompareTime(int mode) override;              // 0=Relative, 1=Absolute

@@ -1,5 +1,6 @@
 #include "ApplicationInternal.h"
 #include "services/recording/RecordingService.h"
+#include <utility>
 
 namespace cgplay {
 
@@ -84,7 +85,14 @@ void MainWindow::_saveState()
         _p->windowSettings->setValue(QStringLiteral("layout/rightPanelVisible"), _p->rightVisible);
         if (_p->horzSplitter) {
             QVariantList sizes;
-            for (const int size : _p->horzSplitter->sizes()) sizes.push_back(size);
+            auto values = _p->horzSplitter->sizes();
+            if (_p->topBar && _p->topBar->focusButton()->isChecked() && values.size() >= 3) {
+                values[1] = _p->leftVisible ? _p->lastLeftPanelWidth : 0;
+                if (values.size() > 3) values[3] = _p->rightVisible ? _p->lastRightPanelWidth : 0;
+                values[2] = qMax(260, _p->horzSplitter->width() - values[1] - values.value(3));
+            }
+            for (const int size : values) sizes.push_back(size);
+            _p->windowSettings->setValue(QStringLiteral("layout/customSideWidths"), _p->sideWidthsCustom);
             _p->windowSettings->setValue(QStringLiteral("layout/sidePanelSizes"), sizes);
         }
         if (_p->aiDock) {
@@ -99,6 +107,7 @@ void MainWindow::_saveState()
 
 bool MainWindow::_confirmSessionChange()
 {
+    if (auto* session = dynamic_cast<SessionManager*>(_p->sessionMgr)) session->finishPendingSave();
     if (!_p->sessionMgr || !_p->sessionMgr->hasUnsavedChanges() ||
         qApp->property("cgplay.automationBackground").toBool() || qApp->property("cgplay.benchmarkMode").toBool())
         return true;
@@ -110,16 +119,43 @@ bool MainWindow::_confirmSessionChange()
 
 void MainWindow::closeEvent(QCloseEvent* event)
 {
+    // Consume the request before any modal callback can re-enter. Only a
+    // specific outstanding subtitle watcher may carry it to a retry.
+    const auto installer = std::exchange(_p->installOnClose, {});
     if (_deferCloseForRecording()) { event->ignore(); return; }
-    if (_p->subtitleSession.state().subtitleGenerationBusy && RecordingService::hasActiveSessions()) {
+    if ((_p->subtitleSession.state().subtitleGenerationBusy || installer) && RecordingService::hasActiveSessions()) {
         if (statusBar()) statusBar()->showMessage(
             QStringLiteral("其他窗口仍在录屏或保存录像，请先停止并保存后再退出。"), 6000);
         event->ignore();
         return;
     }
-    if (!_p->subtitleSession.state().subtitleGenerationBusy && !_confirmSessionChange()) {
+    if (_p->subtitleSession.state().subtitleGenerationBusy) {
+        _p->subtitleSession.cancelTasks();
+        if (auto* watcher = _p->subtitleSession.state().subtitleGenerationWatcher.data()) {
+            _p->installOnClose = installer;
+            connect(watcher, &QFutureWatcherBase::finished, this, &QWidget::close,
+                    Qt::ConnectionType(Qt::QueuedConnection | Qt::UniqueConnection));
+        }
+        if (statusBar()) statusBar()->showMessage(QStringLiteral("正在取消后台字幕任务，完成后关闭。"));
         event->ignore();
         return;
+    }
+    if (!_confirmSessionChange()) { event->ignore(); return; }
+    if (installer) {
+        // Saving may have opened a second modal dialog. Check every recorder
+        // again before committing the update, including other player windows.
+        if (RecordingService::hasActiveSessions()) {
+            QMessageBox::information(this, QStringLiteral("请先保存录屏"),
+                QStringLiteral("还有窗口正在录屏或保存录像。请先停止录屏并等待保存完成，再安装已下载的更新。"));
+            event->ignore();
+            return;
+        }
+        QString error;
+        if (!UpdateService::launchInstaller(*installer, &error)) {
+            QMessageBox::warning(this, QStringLiteral("启动安装失败"), error);
+            event->ignore();
+            return;
+        }
     }
     _p->updateClosing = true;
     if (_p->updateCheckState) {
@@ -129,23 +165,18 @@ void MainWindow::closeEvent(QCloseEvent* event)
         _p->updateDownloadState->cancelled.store(true);
     }
     _p->subtitleSession.cancelTasks();
-    if (_p->subtitleSession.state().subtitleGenerationBusy) {
-        if (auto* watcher = _p->subtitleSession.state().subtitleGenerationWatcher.data()) {
-            connect(watcher, &QFutureWatcherBase::finished, this, &QWidget::close,
-                    Qt::ConnectionType(Qt::QueuedConnection | Qt::UniqueConnection));
-        }
-        if (statusBar()) statusBar()->showMessage(QStringLiteral("正在取消后台字幕任务，完成后关闭。"));
-        event->ignore();
-        return;
-    }
     // Close the active media while the main window and its services are
     // still alive.  This releases tlRender and cancels timeline thumbnails
     // even when another window or a background task keeps the process alive.
-    if (_p->sessionMgr) _p->sessionMgr->clearRecovery();
+    if (_p->sessionMgr) {
+        _p->sessionMgr->disableAutoSave();
+        _p->sessionMgr->clearRecovery();
+    }
     _closeCurrentMedia();
     if (_p->fullscreen) _p->fullscreen->shutdown();
     _saveState();
     event->accept();
+    if (installer) QTimer::singleShot(0, [] { QCoreApplication::quit(); });
 }
 void MainWindow::dragEnterEvent(QDragEnterEvent* event) { if (event->mimeData()->hasUrls()) event->acceptProposedAction(); }
 void MainWindow::dropEvent(QDropEvent* event) { const auto u = event->mimeData()->urls(); if (!u.isEmpty()) openFile(u.first().toLocalFile()); }
@@ -212,7 +243,7 @@ bool MainWindow::eventFilter(QObject* obj, QEvent* event)
         {
             const int boundaryX = (_p->leftVisible && _p->playlist->isVisible())
                 ? _p->playlist->mapToGlobal(QPoint(_p->playlist->width(), 0)).x()
-                : _p->centerSplitter->mapToGlobal(QPoint(0, 0)).x();
+                : _p->viewerShell->mapToGlobal(QPoint(0, 0)).x();
             if (std::abs(globalPos.x() - boundaryX) <= kSidePanelHitRadius) {
                 return 1;
             }
@@ -221,8 +252,8 @@ bool MainWindow::eventFilter(QObject* obj, QEvent* event)
         if (_p->reviewPanel) {
             const int boundaryX = (_p->rightVisible && _p->reviewPanel->isVisible())
                 ? _p->reviewPanel->mapToGlobal(QPoint(0, 0)).x()
-                : _p->centerSplitter->mapToGlobal(
-                      QPoint(_p->centerSplitter->width(), 0)).x();
+                : _p->viewerShell->mapToGlobal(
+                      QPoint(_p->viewerShell->width(), 0)).x();
             if (std::abs(globalPos.x() - boundaryX) <= kSidePanelHitRadius) {
                 return 2;
             }
@@ -602,6 +633,10 @@ void MainWindow::keyPressEvent(QKeyEvent* event)
 
     if (event->key() == Qt::Key_Escape) {
         if (isFullScreen()) { _toggleFullScreen(); return; }
+        if (_p->topBar && _p->topBar->focusButton()->isChecked()) {
+            _p->topBar->focusButton()->setChecked(false);
+            return;
+        }
         if (auto* annotationService = resolveAnnotationService(_p->annotationService, _annoMgr.get())) {
             annotationService->setTool(AnnotationToolbar::Select);
         }
@@ -616,6 +651,18 @@ void MainWindow::keyPressEvent(QKeyEvent* event)
         if (descriptor.shortcut.trimmed().isEmpty()) continue;
         if (QKeySequence(descriptor.shortcut).matches(pressed) != QKeySequence::ExactMatch) continue;
         if (_executeCommandId(descriptor.id)) {
+            event->accept();
+            return;
+        }
+    }
+    if (event->key()==Qt::Key_Slash && mods==Qt::NoModifier && !isFullScreen() && _p->playlist) {
+        if (_p->topBar->focusButton()->isChecked()) _p->topBar->focusButton()->setChecked(false);
+        if (_p->leftPanelAction) _p->leftPanelAction->setChecked(true);
+        _p->activeSidePanel=1;
+        _applyAdaptiveSidePanelLayout(true);
+        if (auto* search=_p->playlist->findChild<QLineEdit*>(QStringLiteral("PlaylistSearch"))) {
+            search->setFocus();
+            search->selectAll();
             event->accept();
             return;
         }

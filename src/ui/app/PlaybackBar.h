@@ -8,6 +8,7 @@
 #include <memory>
 
 class QTimer;
+class QHBoxLayout;
 class QAction;
 class QResizeEvent;
 
@@ -24,6 +25,10 @@ public:
     ~PlaybackBar() override;
 
     QToolButton* playBtn() const { return _btnPlay; }
+    void setProgressButton(QToolButton* progress);
+    void applyReviewStyle();
+    void setPlayButtonColors(const QColor& background, const QColor& hover,
+                             const QColor& pressed, const QColor& foreground);
     void setTranslationVisible(bool visible);
     bool translationVisible() const;
     void setTranslationMode(const QString& modeId);
@@ -36,12 +41,14 @@ public:
     bool displaySeconds() const { return _displaySeconds; }
 
 Q_SIGNALS:
+    void fullscreenRequested();
     void translationVisibilityToggled(bool visible);
     void translationModeChanged(const QString& modeId);
     void navigationStepChanged(bool inSeconds, int amount);
     void displaySecondsChanged(bool enabled);
 
 protected:
+    bool eventFilter(QObject* watched, QEvent* event) override;
     void paintEvent(QPaintEvent* event) override;
     void resizeEvent(QResizeEvent* event) override;
 
@@ -49,6 +56,7 @@ private:
     QToolButton* _makeBtn(const QString& text, const QString& tip, int size, bool accent=false);
     void _updateTranslationModeButton();
     void _onStateChanged(int state);
+    void _refreshPlayGlyph();
     void _refreshPlaybackOptions();
     void _queueVolumeValue(int sliderValue);
     void _applyPendingVolume();
@@ -68,7 +76,17 @@ private:
     QAction*     _actHighQualityMode = nullptr;
     QToolButton* _btnLoop     = nullptr;
     QToolButton* _btnMute     = nullptr;
-    QLabel*      _lblFPS      = nullptr;
+    QHBoxLayout* _readout = nullptr;
+    QToolButton* _progress = nullptr;
+    QToolButton* _first = nullptr;
+    QToolButton* _last = nullptr;
+    QToolButton* _expand = nullptr;
+    QToolButton* _more = nullptr;
+    QSlider* _inlineVolume = nullptr;
+    bool _playing = false;
+    QColor _playColor;
+    QColor _playHoverColor;
+    QColor _playPressedColor;
     QToolButton* _lblFrame    = nullptr;
     QToolButton* _btnNavigationStep = nullptr;
     QSlider*     _volSlider   = nullptr;

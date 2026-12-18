@@ -10,7 +10,7 @@ import zipfile
 from tests.native_probe_runtime import deploy_runtime
 
 ROOT = Path(__file__).resolve().parents[1]
-OUT = ROOT / 'tests/artifacts/fix_review_20261101/stage10'
+OUT = Path(os.environ.get('CGPLAY_METADATA_ARTIFACT', ROOT / 'tests/artifacts/fix_review_20261101/stage10'))
 QT = Path(os.environ.get('CGPLAY_TEST_QT_ROOT', 'E:/rjkf/CGPlay-deps/engine_migration_1_0_8/qt-6.11.3-msvc2022_64'))
 TL = Path(os.environ.get('CGPLAY_TEST_TL_ROOT', 'E:/rj/CGV/tlRender-main/install-Release'))
 NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
@@ -58,6 +58,13 @@ int main(int argc,char**argv) {
  result["redoRestoresHistory"]=manager.redo()&&manager.get(a.id)->comment=="edited"&&manager.get(a.id)->latestCommentText()=="edited";
  const QString valid=dir.filePath("valid.review.json");QVector<AnnotationItem> loaded;QString error;
  result["saveLoadHistoryRoundTrip"]=AnnotationStorage::save(manager.all(),valid)&&AnnotationStorage::load(valid,&loaded,&error)&&loaded.size()==1&&loaded[0].latestCommentText()=="edited";
+ AnnotationItem thread;thread.comment="origin";thread.points={QPointF(33,22)};
+ thread.addComment("reply","reviewer",ReviewStatus::InProgress,"team");manager.add(thread);
+ manager.updateAnnotationComment(thread.id,"new subject");
+ result["replySurvivesParentEdit"]=manager.get(thread.id)->latestCommentText()=="reply"&&manager.get(thread.id)->comment=="new subject";
+ result["replyHistoryUndo"]=manager.undo()&&manager.get(thread.id)->comment=="origin"&&manager.redo()&&manager.get(thread.id)->latestCommentText()=="reply";
+ result["replyRoundTrip"]=AnnotationStorage::save(manager.all(),valid)&&AnnotationStorage::load(valid,&loaded,&error)&&
+    loaded.size()==2&&loaded[1].comments.size()==1&&loaded[1].comments[0].author=="reviewer"&&loaded[1].comments[0].text=="reply";
  manager.remove(a.id);AnnotationItem b;b.id="B";b.points={QPointF(30,40)};manager.replaceAnnotations({b});
  result["replacementIsHistoryBoundary"]=!manager.canUndo()&&!manager.canRedo()&&!manager.undo()&&manager.selectedAnnotationId().isEmpty()&&manager.count()==1&&manager.get("B");
  const QString bad=dir.filePath("broken.review.json");QFile broken(bad);broken.open(QIODevice::WriteOnly);broken.write("{unfinished");broken.close();
@@ -143,6 +150,7 @@ QFile marker(QDir(destinationPath).filePath("marker.txt"));result[name]=ok&&mark
         paths = paths.replace('GUARD', guard).replace('ARCHIVE_COMMAND', archive_command)
         media_headers = r'''
 #include "media/MediaProbe.h"
+#include "media/PlaybackVideoStream.h"
 #include "common/jobs/JobSystem.h"
 #include <QProcess>
 #include <algorithm>

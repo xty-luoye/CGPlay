@@ -12,6 +12,9 @@
 #include <optional>
 #include <functional>
 #include <QFuture>
+#include <QFutureWatcher>
+#include <QLockFile>
+#include <QQueue>
 
 namespace cgplay {
 
@@ -30,7 +33,7 @@ public:
     explicit SessionManager(MainWindow* mainWindow,
                             std::shared_ptr<AnnotationManager> annoMgr,
                             std::shared_ptr<OcioManager>       ocioMgr,
-                            QObject* parent = nullptr);
+                            QObject* parent = nullptr, const QString& recoveryDirectory = {});
     ~SessionManager() override;
 
     // ── 会话路径 ──────────────────────────────────────────────────────────
@@ -42,10 +45,15 @@ public:
     bool save(const QString& path = {}) override;
     bool load(const QString& path) override;
     bool saveAs() override;
+    void requestSave(bool choosePath = false, const QString& path = {});
+    void finishPendingSave();
+    bool isSaving() const { return _saveWatcher != nullptr; }
+    void activateReview(const QString& path);
     double restoreFps(const QString& path) const;
     void playlistEdited();
     bool acceptsMediaRange(int frames);
     bool isRestoring() const { return _pendingRestore.has_value(); }
+    void setRestoreCancellation(std::function<void()> cancel);
 
     // ── 自动保存 ──────────────────────────────────────────────────────────
     void enableAutoSave(int intervalMs = 300000) override;  // 默认 5 分钟
@@ -72,7 +80,15 @@ Q_SIGNALS:
     void dirtyChanged(bool dirty);
 
 private:
-    QJsonObject _serialize() const;
+    QString     _chooseSavePath() const;
+    void        _startNextSave();
+    void        _finishOneSave();
+    bool        _completeSave(const QString& path, quint64 revision, const QString& error);
+    bool        _canSnapshot() const;
+    bool        _claimRecovery(const QString& path) const;
+    void        _releaseFailedRecovery();
+    QJsonObject _serialize(bool includePlaylist = true) const;
+    std::function<QString()> _snapshotWriter(const QString& path, bool recovery) const;
     bool        _deserialize(const QJsonObject& root, QString* error = nullptr);
     bool        _beginRestore(const QJsonObject& root, const QString& path, bool recovery);
     void        _finishRestore(quint64 generation);
@@ -88,10 +104,26 @@ private:
         bool recovery = false;
         bool playerOpening = false;
         std::function<void()> commitColor;
+        std::function<bool()> commitCompare;
+        std::function<void()> cancelOpen;
     };
     std::optional<PendingRestore> _pendingRestore;
     quint64 _restoreGeneration = 0;
     QFuture<void> _recoveryWrite;
+    struct SaveRequest {
+        QString path;
+        quint64 revision;
+        std::function<QString()> write;
+    };
+    QFutureWatcher<QString>* _saveWatcher = nullptr;
+    QQueue<SaveRequest> _saveQueue;
+    quint64 _revision = 0;
+    QString _recoveryDirectory;
+    mutable QString _ownedRecovery;
+    mutable std::unique_ptr<QLockFile> _recoveryLock;
+    QString _reviewKey;
+    QJsonObject _otherReviews;
+    bool _switchingReview = false;
     bool _committing = false;
     bool _openingRestoreMedia = false;
     bool _preserveRecovery = false;

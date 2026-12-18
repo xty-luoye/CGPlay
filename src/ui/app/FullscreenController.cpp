@@ -37,15 +37,6 @@ void keepFullscreenComposition(QWidget* window)
 #endif
 }
 
-void setContentHostMargins(QSplitter* splitter, bool fullscreen)
-{
-    QWidget* contentHost = splitter ? splitter->parentWidget() : nullptr;
-    QLayout* contentLayout = contentHost ? contentHost->layout() : nullptr;
-    if (contentLayout) {
-        contentLayout->setContentsMargins(fullscreen ? QMargins{} : QMargins{16, 0, 16, 8});
-    }
-}
-
 void hideDockWidgetsForFullscreen(QWidget* owner)
 {
     if (!owner) return;
@@ -72,7 +63,7 @@ void restoreDockWidgetsAfterFullscreen(QWidget* owner)
 
 void setFullscreenSplitterHandles(QSplitter* horizontal, QSplitter* vertical, bool fullscreen)
 {
-    if (horizontal) horizontal->setHandleWidth(fullscreen ? 0 : 8);
+    if (horizontal) horizontal->setHandleWidth(fullscreen ? 0 : 1);
     if (vertical) vertical->setHandleWidth(fullscreen ? 0 : 1);
 }
 
@@ -167,7 +158,6 @@ void FullscreenController::toggle()
         } else {
             _window->_onAnnotationModeToggled(false);
         }
-        setContentHostMargins(_window->_p->horzSplitter, false);
         setFullscreenSplitterHandles(_window->_p->horzSplitter, _window->_p->centerSplitter, false);
         if (_window->_p->centerSplitter) {
             _window->_p->centerSplitter->setCollapsible(1, false);
@@ -237,7 +227,7 @@ void FullscreenController::toggle()
         _state.fullscreenStatusBar = _window->statusBar() ? _window->statusBar()->isVisible() : true;
         _state.fullscreenCompareBar = _window->_p->compareBar->isVisible();
         _state.fullscreenAIDock = _window->_p->aiDock ? _window->_p->aiDock->isVisible() : false;
-        _state.fullscreenViewerChrome = true;
+        _state.fullscreenViewerChrome = !_window->_p->topBar->focusButton()->isChecked();
         if (!restoreInFlight)
             _state.fullscreenCenterSizes = _window->_p->centerSplitter ? _window->_p->centerSplitter->sizes() : QList<int>{};
         _state.fullscreenTimelineHeight = _window->_p->timeline->height();
@@ -251,7 +241,6 @@ void FullscreenController::toggle()
         if (_state.fullscreenEntryUpdatesSuspended) _window->setUpdatesEnabled(false);
         _state.fullscreenLastCursorPos = systemCursorPosition();
         _state.fullscreenMousePollTimer->stop();
-        setContentHostMargins(_window->_p->horzSplitter, true);
         setFullscreenSplitterHandles(_window->_p->horzSplitter, _window->_p->centerSplitter, true);
         setChromeVisible(false, true);
         _window->showFullScreen();

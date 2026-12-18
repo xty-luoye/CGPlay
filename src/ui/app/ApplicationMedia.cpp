@@ -83,6 +83,10 @@ private:
 
 void MainWindow::openFile(const QString& path)
 {
+    if (_p->sessionMgr && path.endsWith(QStringLiteral(".cgsession"), Qt::CaseInsensitive)) {
+        if (_confirmSessionChange()) _p->sessionMgr->load(path);
+        return;
+    }
     _openFile(path, nullptr);
 }
 
@@ -117,6 +121,10 @@ void MainWindow::_openFile(const QString& path, const MediaOpenProbe* prepared,
 {
     if (path.isEmpty()) return;
     const bool fromPlaylist = playlistItem.isValid();
+    // Supersede a slow AV1/PNG conversion immediately, including while the
+    // replacement is still being probed or will ultimately be rejected.
+    if (auto* controller = dynamic_cast<PlaybackController*>(_p->playbackCtrl.get()))
+        controller->cancelPendingOpen();
 
     _p->pendingComparePath.clear();
     disconnect(_p->playlistOpenConnection);
@@ -156,6 +164,23 @@ void MainWindow::_openFile(const QString& path, const MediaOpenProbe* prepared,
     _p->mediaProbeJob = job;
     auto* session = dynamic_cast<SessionManager*>(_p->sessionMgr);
     const bool restoring = session && session->isRestoring();
+    if (restoring) {
+        // A review edit can supersede a restore during either the probe or
+        // a compatibility conversion. Release only that request's state.
+        session->setRestoreCancellation([this, generation] {
+            if (generation != _p->mediaProbeGeneration) return;
+            ++_p->mediaProbeGeneration;
+            if (_p->mediaProbeJob) {
+                _p->mediaProbeJob->cancel();
+                _p->mediaProbeJob.clear();
+            }
+            if (auto* controller = dynamic_cast<PlaybackController*>(_p->playbackCtrl.get()))
+                controller->cancelPendingOpen();
+            disconnect(_p->playlistOpenConnection);
+            _p->autoPlayPending = false;
+            _p->pendingComparePath.clear();
+        });
+    }
     const auto finish = [this, job, path, restoring, sequenceFpsOverride, generation, mediaInfo = probe.info,
                          playlistItem, fromPlaylist](const JobOutcome& outcome) {
         job->deleteLater();
@@ -165,9 +190,13 @@ void MainWindow::_openFile(const QString& path, const MediaOpenProbe* prepared,
         if (generation != _p->mediaProbeGeneration) {
             return;
         }
-        if ((fromPlaylist && !playlistItem.isValid()) ||
-            mediaInfo->error == QStringLiteral("Media probe canceled")) {
+        if (fromPlaylist && !playlistItem.isValid()) {
             _p->pendingComparePath.clear();
+            return;
+        }
+        if (mediaInfo->error == QStringLiteral("Media probe canceled")) {
+            _p->pendingComparePath.clear();
+            Q_EMIT mediaOpenFailed(path, mediaInfo->error);
             return;
         }
         if (!outcome.succeeded()) {
@@ -176,9 +205,12 @@ void MainWindow::_openFile(const QString& path, const MediaOpenProbe* prepared,
                 ? QStringLiteral("Media probing failed or was canceled.") : outcome.errorMessage);
             return;
         }
-        // A missing file leaves the native player untouched. Do not clear
-        // the current annotations, timeline and recovery identity either.
-        if (!mediaInfo->exists) {
+        // A rejected video must not tear down a working player, timeline,
+        // or review. Missing probe tools and timeouts still allow native I/O.
+        const bool invalidVideo = mediaInfo->isVideo && !mediaInfo->error.isEmpty() &&
+            mediaInfo->error != QStringLiteral("ffprobe not found") &&
+            !mediaInfo->error.contains(QStringLiteral("timed out"), Qt::CaseInsensitive);
+        if (!mediaInfo->exists || invalidVideo) {
             _p->pendingComparePath.clear();
             Q_EMIT mediaOpenFailed(path, mediaInfo->error);
             return;
@@ -216,7 +248,6 @@ void MainWindow::_openFile(const QString& path, const MediaOpenProbe* prepared,
 void MainWindow::_selectCompareB(const QString& path)
 {
     if (path.isEmpty() || !_p->playbackCtrl || !_p->compareBar) return;
-    _p->compareBar->setShotBLabel(QFileInfo(path).completeBaseName());
     _p->compareBar->show();
     if (_p->mediaProbeJob || _p->autoPlayPending) {
         // The A player may still belong to the previous media. Apply only the
@@ -226,7 +257,25 @@ void MainWindow::_selectCompareB(const QString& path)
     }
     _p->pendingComparePath.clear();
     if (!_p->playbackCtrl->isValid()) return;
-    _p->playbackCtrl->setCompareFile(path);
+    if (auto* controller = dynamic_cast<PlaybackController*>(_p->playbackCtrl.get())) {
+        double fps = 0.;
+        if (MediaProbe::isStillImagePath(path) && _p->playlist) {
+            auto* list = _p->playlist->model();
+            for (int row = 0; row < list->shotCount(); ++row) {
+                const auto& shot = list->shotAt(row);
+                if (shot.path == path && shot.fps > 0.) { fps = shot.fps; break; }
+            }
+        }
+        auto attach = controller->prepareCompare(path, 0, fps);
+        if (!attach || !attach()) {
+            statusBar()->showMessage(tr("无法打开对比素材 B。%1").arg(path), 8000);
+            return;
+        }
+    } else {
+        _p->playbackCtrl->setCompareFile(path);
+        if (!_p->playbackCtrl->hasCompare()) return;
+    }
+    _p->compareBar->setShotBLabel(QFileInfo(path).completeBaseName());
     _p->compareBar->setCompareMode(5);
 }
 
@@ -236,21 +285,84 @@ void MainWindow::_openFileWithMediaInfo(
     const MediaInfo& mediaInfo,
     const QPersistentModelIndex& playlistItem)
 {
-    const QFileInfo incomingInfo(path);
-    const QString incomingSuffix = incomingInfo.suffix().toLower();
-
-    _resetMediaSession(path, SubtitleGenerationService::mediaFingerprint(path, mediaInfo.durationSeconds));
-    _p->cacheManager->clear();
-    if (auto* annotationService = resolveAnnotationService(_p->annotationService, _annoMgr.get())) {
-        annotationService->clearAnnotations();
-        annotationService->selectAnnotation(QString());
-    }
+    // File existence and a successful metadata probe do not guarantee a
+    // playable native timeline. Keep the review, subtitle workers, cache and
+    // displayed media tied to the old player until the new one is ready.
+    const auto commitMedia = [this, path, mediaInfo] {
+        _resetMediaSession(path, SubtitleGenerationService::mediaFingerprint(path, mediaInfo.durationSeconds));
+        _p->cacheManager->clear();
+        if (auto* stats = _p->playbackCtrl->playbackStats()) stats->reset();
+        if (_p->timeline) _p->timeline->setMediaPath(path);
+        if (_p->timeline && _annoMgr) {
+            _p->timeline->setReviewMarkers(review::index(_annoMgr->all()));
+            _p->timeline->setActiveReview(_annoMgr->selectedAnnotationId());
+        }
+        // Apply after the timeline/player exists so tlRender's GPU viewport
+        // receives the ACES options for the newly opened EXR item.
+        const QString incomingSuffix = mediaInfo.extension.isEmpty() ? QFileInfo(path).suffix().toLower() : mediaInfo.extension;
+        if (incomingSuffix == QStringLiteral("exr") && _p->ocioManager && _p->playbackCtrl->isValid()) {
+            _p->ocioManager->applyExrSceneLinearDefaults();
+            // Playback creates the tlRender video item asynchronously. Rebind
+            // once after that item exists so its GPU display shader receives the
+            // exact ACES 1.2 options instead of retaining the pre-open defaults.
+            const quint64 generation = _p->mediaGenerationId;
+            const auto initialColorOptions = _p->ocioManager->currentOptions();
+            QTimer::singleShot(250, this, [this, generation, path, initialColorOptions] {
+                if (generation != _p->mediaGenerationId || _p->currentPath != path ||
+                    !_p->playbackCtrl->isValid()) return;
+                // A loaded session or a user adjustment owns its selected transform;
+                // this delayed GPU rebind must not replace it with EXR defaults.
+                if (_p->ocioManager->currentOptions() != initialColorOptions) return;
+                _p->ocioManager->applyExrSceneLinearDefaults();
+            });
+        }
+        const QString codecText = formatCodecText(mediaInfo);
+        const QString resText = mediaInfo.resolutionText();
+        const QString session = _p->sessionMgr ? _p->sessionMgr->sessionPath() : QString{};
+        const QFileInfo file(path);
+        _p->topBar->setDocumentPaths(path, session);
+        const QString bitrateUnit = _p->performanceService
+            ? _p->performanceService->bitrateDisplayUnit()
+            : QStringLiteral("auto");
+        const QString bitrateText = QStringLiteral("码率: %1").arg(mediaInfo.bitrateText(bitrateUnit));
+        if (_p->reviewPanel) {
+            _p->reviewPanel->resetComposer();
+            _p->reviewPanel->setMediaDetails(QStringLiteral("媒体信息\n\n%1\n\n分辨率   %2\n帧率   %3 FPS\n总帧数   %4\n编码   %5\n%6")
+                .arg(file.fileName(),resText).arg(_p->playbackCtrl->fps(),0,'g',6)
+                .arg(_p->playbackCtrl->totalFrames()).arg(codecText,bitrateText));
+        }
+        const QString fpsText = PerformanceService::formatFpsText(_p->playbackCtrl->fps() > 0.0 ? _p->playbackCtrl->fps() : mediaInfo.fps);
+        _p->lblCodec->setText(codecText);
+        _p->lblRes->setText(resText);
+        _p->lblBitrate->setText(bitrateText);
+        _p->lblFPS->setText(fpsText);
+        if (_p->performanceService) {
+            _p->performanceService->applyMediaInfo(mediaInfo, _p->playbackCtrl.get());
+        } else if (_p->topBar) {
+            _p->topBar->codecLabel()->setText(codecText);
+            _p->topBar->resolutionLabel()->setText(resText);
+            _p->topBar->fpsLabel()->setText(PerformanceService::formatFpsText(_p->playbackCtrl->fps() > 0.0 ? _p->playbackCtrl->fps() : mediaInfo.fps, 0));
+        }
+        CGPLAY_LOG().fileOpened(path, _p->playbackCtrl->totalFrames(), _p->playbackCtrl->fps(), 0, 0, codecText);
+        if (_p->viewer && _p->playbackCtrl->isValid()) {
+            _p->viewer->setFocus(Qt::OtherFocusReason);
+        }
+    };
+    const auto* controller = dynamic_cast<PlaybackController*>(_p->playbackCtrl.get());
+    const auto* manager = dynamic_cast<SessionManager*>(_p->sessionMgr);
+    const bool keepB = controller && controller->hasCompare() && _p->compareBar &&
+        !_p->compareBar->isAutoClearB() && !(manager && manager->isRestoring());
+    const QString previousB = keepB ? controller->comparePath() : QString();
+    const int previousTime = keepB ? controller->compareTimeMode() : 0;
+    const double previousRate = keepB ? controller->compareSequenceFps() : 0.;
+    const int previousMode = keepB ? _p->compareBar->compareMode() : 0;
     if (auto* events = _p->playbackCtrl->signalProxy()) {
         _p->playlistOpenConnection = connect(events, &PlaybackServiceSignals::fileOpened, this,
-            [this, path, mediaInfo, sequenceFpsOverride, playlistItem,
-             fromPlaylist = playlistItem.isValid()](const QString& openedPath) {
-                if (openedPath != path) return;
-                if (fromPlaylist && !playlistItem.isValid()) return;
+            [this, path, mediaInfo, sequenceFpsOverride, playlistItem, previousB, previousTime, commitMedia,
+             previousRate, previousMode, fromPlaylist = playlistItem.isValid()](const QString& openedPath) {
+                if (openedPath != path || _p->playbackCtrl->currentPath() != path) return;
+                disconnect(_p->playlistOpenConnection);
+                commitMedia();
 #if CGPLAY_HAS_TLRENDER
                 if (std::max(mediaInfo.width, mediaInfo.height) > 4096 &&
                     mediaInfo.codecName.compare(QStringLiteral("hevc"), Qt::CaseInsensitive) == 0) {
@@ -258,7 +370,28 @@ void MainWindow::_openFileWithMediaInfo(
                         _pausedSeekCache = std::make_unique<PausedHevcSeekCache>(player);
                 }
 #endif
-                if (auto* session = dynamic_cast<SessionManager*>(_p->sessionMgr); session && session->isRestoring()) return;
+                if (auto* session = dynamic_cast<SessionManager*>(_p->sessionMgr)) {
+                    if (session->isRestoring()) return;
+                    session->activateReview(path);
+                } else if (auto* service = resolveAnnotationService(_p->annotationService, _annoMgr.get())) {
+                    service->clearAnnotations();
+                    _autoLoadReview();
+                }
+                if (_p->compareBar) {
+                    _p->compareBar->setShotALabel(QFileInfo(path).completeBaseName());
+                    bool attached = false;
+                    if (!previousB.isEmpty() && _p->pendingComparePath.isEmpty()) {
+                        if (auto* ctrl = dynamic_cast<PlaybackController*>(_p->playbackCtrl.get())) {
+                            auto commit = ctrl->prepareCompare(previousB, previousTime, previousRate);
+                            attached = commit && commit();
+                        }
+                    }
+                    _p->compareBar->setShotBLabel(attached ? QFileInfo(previousB).completeBaseName() : QStringLiteral("--"));
+                    if (attached) _p->compareBar->setCompareMode(previousMode);
+                    else if (_p->pendingComparePath.isEmpty() && _p->compareBar->compareMode() != 0)
+                        _p->compareBar->setCompareMode(0);
+                }
+                if (fromPlaylist && !playlistItem.isValid()) return;
                 if (_p->playlist && _p->playlist->model()) {
                     auto* playlistModel = _p->playlist->model();
                     int existingIndex = playlistItem.row();
@@ -294,58 +427,41 @@ void MainWindow::_openFileWithMediaInfo(
                 }
             });
     }
-    if (auto* s = _p->playbackCtrl->playbackStats()) s->reset();
-    if (_p->timeline) _p->timeline->setMediaPath(path);
     _p->autoPlayPending = mediaInfo.isVideo;
+    const auto generation = _p->mediaProbeGeneration;
+    const auto* sourceModel = playlistItem.model();
     Q_EMIT mediaPlayerOpening(path);
+    if (generation != _p->mediaProbeGeneration) return;
+    if (sourceModel && !playlistItem.isValid()) {
+        disconnect(_p->playlistOpenConnection);
+        _p->autoPlayPending = false;
+        _p->pendingComparePath.clear();
+        return;
+    }
     if (auto* playback = dynamic_cast<PlaybackController*>(_p->playbackCtrl.get())) {
         auto* app = qobject_cast<Application*>(qApp);
         const auto hw = app ? app->hwDecodeManager() : nullptr;
         const bool tryHardware = hw && hw->shouldTryHardware(
             mediaInfo.codecName, mediaInfo.pixelFormat, mediaInfo.width, mediaInfo.height);
         playback->openFile(path, sequenceFpsOverride, mediaInfo.codecName, tryHardware);
+        // An AV1 or PNG MOV conversion outlives the metadata probe. Follow
+        // the original persistent index through sorts, moves and duplicates.
+        // Bind the listeners to this job so completed opens leave none behind.
+        if (const auto* conversion = playback->pendingConversion(); sourceModel && conversion &&
+            generation == _p->mediaProbeGeneration) {
+            const auto cancelRemoved = [this, playlistItem, generation, playback, conversion] {
+                if (playlistItem.isValid() || generation != _p->mediaProbeGeneration ||
+                    playback->pendingConversion() != conversion) return;
+                playback->cancelPendingOpen();
+                disconnect(_p->playlistOpenConnection);
+                _p->autoPlayPending = false;
+                _p->pendingComparePath.clear();
+            };
+            connect(sourceModel, &QAbstractItemModel::rowsRemoved, conversion, cancelRemoved);
+            connect(sourceModel, &QAbstractItemModel::modelReset, conversion, cancelRemoved);
+        }
     } else {
         _p->playbackCtrl->openFile(path, sequenceFpsOverride);
-    }
-    // Apply after the timeline/player exists so tlRender's GPU viewport
-    // receives the ACES options for the newly opened EXR item.
-    if (incomingSuffix == QStringLiteral("exr") && _p->ocioManager && _p->playbackCtrl->isValid()) {
-        _p->ocioManager->applyExrSceneLinearDefaults();
-        // Playback creates the tlRender video item asynchronously. Rebind
-        // once after that item exists so its GPU display shader receives the
-        // exact ACES 1.2 options instead of retaining the pre-open defaults.
-        const quint64 generation = _p->mediaGenerationId;
-        const auto initialColorOptions = _p->ocioManager->currentOptions();
-        QTimer::singleShot(250, this, [this, generation, path, initialColorOptions] {
-            if (generation != _p->mediaGenerationId || _p->currentPath != path ||
-                !_p->playbackCtrl->isValid()) return;
-            // A loaded session or a user adjustment owns its selected transform;
-            // this delayed GPU rebind must not replace it with EXR defaults.
-            if (_p->ocioManager->currentOptions() != initialColorOptions) return;
-            _p->ocioManager->applyExrSceneLinearDefaults();
-        });
-    }
-    const QString codecText = formatCodecText(mediaInfo);
-    const QString resText = mediaInfo.resolutionText();
-    const QString bitrateUnit = _p->performanceService
-        ? _p->performanceService->bitrateDisplayUnit()
-        : QStringLiteral("auto");
-    const QString bitrateText = QStringLiteral("码率: %1").arg(mediaInfo.bitrateText(bitrateUnit));
-    const QString fpsText = PerformanceService::formatFpsText(_p->playbackCtrl->fps() > 0.0 ? _p->playbackCtrl->fps() : mediaInfo.fps);
-    _p->lblCodec->setText(codecText);
-    _p->lblRes->setText(resText);
-    _p->lblBitrate->setText(bitrateText);
-    _p->lblFPS->setText(fpsText);
-    if (_p->performanceService) {
-        _p->performanceService->applyMediaInfo(mediaInfo, _p->playbackCtrl.get());
-    } else if (_p->topBar) {
-        _p->topBar->codecLabel()->setText(codecText);
-        _p->topBar->resolutionLabel()->setText(resText);
-        _p->topBar->fpsLabel()->setText(PerformanceService::formatFpsText(_p->playbackCtrl->fps() > 0.0 ? _p->playbackCtrl->fps() : mediaInfo.fps, 0));
-    }
-    CGPLAY_LOG().fileOpened(path, _p->playbackCtrl->totalFrames(), _p->playbackCtrl->fps(), 0, 0, codecText);
-    if (_p->viewer && _p->playbackCtrl->isValid()) {
-        _p->viewer->setFocus(Qt::OtherFocusReason);
     }
 }
 
@@ -396,7 +512,11 @@ void MainWindow::_closeCurrentMedia()
         _p->mediaProbeJob.clear();
     }
     _resetMediaSession({}, {});
-    if (auto* annotationService = resolveAnnotationService(_p->annotationService, _annoMgr.get())) {
+    if (_p->topBar)
+        _p->topBar->setDocumentPaths({}, _p->sessionMgr ? _p->sessionMgr->sessionPath() : QString{});
+    if (auto* session = dynamic_cast<SessionManager*>(_p->sessionMgr)) {
+        session->activateReview({});
+    } else if (auto* annotationService = resolveAnnotationService(_p->annotationService, _annoMgr.get())) {
         annotationService->clearAnnotations();
         annotationService->selectAnnotation(QString());
     }
@@ -411,6 +531,8 @@ void MainWindow::_closeCurrentMedia()
     }
     if (_p->reviewPanel) {
         _p->reviewPanel->refresh({}, 0);
+        _p->reviewPanel->resetComposer();
+        _p->reviewPanel->setMediaDetails({});
         _p->reviewPanel->selectById({});
     }
     if (_p->compareBar) {
@@ -515,7 +637,12 @@ void MainWindow::_autoLoadReview()
                 other != media) return;
         }
     }
-    auto anns = AnnotationStorage::load(rp);
+    QVector<AnnotationItem> anns;
+    QString error;
+    if (!AnnotationStorage::load(rp, &anns, &error)) {
+        statusBar()->showMessage(tr("无法读取已保存的批注。%1").arg(error), 8000);
+        return;
+    }
     if (anns.isEmpty()) return;
     if (auto* annotationService = resolveAnnotationService(_p->annotationService, _annoMgr.get())) {
         annotationService->replaceAnnotations(anns);
@@ -640,6 +767,7 @@ void MainWindow::_restoreSplitterLayoutIfNeeded()
                 const WorkspaceProfile& workspace = _p->workspaceController->currentProfile();
                 const auto playlist = workspace.panels.value(QStringLiteral("playlist"));
                 const auto review = workspace.panels.value(QStringLiteral("review"));
+                _p->sideWidthsCustom = playlist.size > 0 || review.size > 0;
                 _p->leftVisible = workspace.panels.contains(QStringLiteral("playlist")) ? playlist.visible : true;
                 _p->rightVisible = workspace.panels.contains(QStringLiteral("review")) ? review.visible : true;
                 if (playlist.size > 0) _p->lastLeftPanelWidth = playlist.size;
@@ -685,6 +813,14 @@ void MainWindow::_restoreSplitterLayoutIfNeeded()
             ->value(QStringLiteral("layout/sidePanelSizes"))
             .toList();
         if (stored.size() == _p->horzSplitter->count()) {
+            // Pre-design installations saved 160/160 as implicit defaults.
+            // Migrate only that pair. Never replace deliberate manual widths.
+            const bool custom = _p->windowSettings->value(QStringLiteral("layout/customSideWidths"),
+                stored.value(1).toInt() != 160 || stored.value(3).toInt() != 160).toBool();
+            if (!custom) return;
+            _p->sideWidthsCustom = true;
+            if (stored.value(1).toInt() > 0) _p->lastLeftPanelWidth = stored[1].toInt();
+            if (stored.value(3).toInt() > 0) _p->lastRightPanelWidth = stored[3].toInt();
             QList<int> sizes;
             sizes.reserve(stored.size());
             for (const QVariant& value : stored) {
@@ -710,23 +846,13 @@ void MainWindow::_applyAdaptiveSidePanelLayout(bool force)
     }
 
     const int mode = totalWidth < 760 ? 0 : (totalWidth < 1220 ? 1 : 2);
-    if (!force && mode == _p->sidePanelLayoutMode) {
+    if (!force && mode == _p->sidePanelLayoutMode && totalWidth == _p->lastLayoutWidth)
         return;
-    }
     _p->sidePanelLayoutMode = mode;
-
-    const QList<int> currentSizes = _p->horzSplitter->sizes();
-    const int currentLeft = currentSizes.size() > 1 ? currentSizes[1] : 0;
-    const int currentRight = currentSizes.size() > 3 ? currentSizes.constLast() : 0;
-    if (_p->playlist->isVisible() && currentLeft > 0) {
-        _p->lastLeftPanelWidth = qBound(1, currentLeft, 520);
-    }
-    if (_p->reviewPanel && _p->reviewPanel->isVisible() && currentRight > 0) {
-        _p->lastRightPanelWidth = qBound(1, currentRight, 520);
-    }
-
-    bool showLeft = _p->leftVisible;
-    bool showRight = _p->rightVisible && _p->reviewPanel;
+    _p->lastLayoutWidth = totalWidth;
+    const bool focus = _p->topBar->focusButton()->isChecked();
+    bool showLeft = _p->leftVisible && !focus;
+    bool showRight = _p->rightVisible && _p->reviewPanel && !focus;
     if (mode == 0 && showLeft && showRight) {
         showLeft = _p->activeSidePanel == 1;
         showRight = !showLeft;
@@ -747,18 +873,23 @@ void MainWindow::_applyAdaptiveSidePanelLayout(bool force)
         _p->rightPanelAction->setChecked(_p->rightVisible);
     }
 
-    const bool dualPanels = showLeft && showRight;
-    // Match the pre-customization reference proportions: the in-player
-    // playlist/review rails stay compact so the viewer remains dominant.
-    const int defaultSideWidth = mode == 0 ? 220 : (dualPanels ? 160 : 240);
-    const int minimumRestoredSideWidth = dualPanels ? (mode == 0 ? defaultSideWidth : 1) : 220;
-    const int leftWidth = showLeft
-        ? (_p->lastLeftPanelWidth > 0 ? qBound(minimumRestoredSideWidth, _p->lastLeftPanelWidth, 520) : defaultSideWidth)
-        : 0;
-    const int rightWidth = showRight
-        ? (_p->lastRightPanelWidth > 0 ? qBound(minimumRestoredSideWidth, _p->lastRightPanelWidth, 520) : defaultSideWidth)
-        : 0;
-    const int centerWidth = std::max(360, totalWidth - leftWidth - rightWidth);
+    const int defaultLeft = qBound(178, qRound(totalWidth * 321. / 1920.), 410);
+    const int defaultRight = qBound(210, qRound(totalWidth * 373. / 1920.), 460);
+    if (!_p->sideWidthsCustom) {
+        _p->lastLeftPanelWidth = defaultLeft;
+        _p->lastRightPanelWidth = defaultRight;
+    }
+    int leftWidth = showLeft ? qBound(1, _p->lastLeftPanelWidth, 520) : 0;
+    int rightWidth = showRight ? qBound(1, _p->lastRightPanelWidth, 520) : 0;
+    const int room = qMax(0, totalWidth - 320 - 2);
+    if (leftWidth + rightWidth > room) {
+        leftWidth = qRound(double(leftWidth) * room / qMax(1, leftWidth + rightWidth));
+        rightWidth = room - leftWidth;
+    }
+    const int centerWidth = qMax(260, totalWidth - leftWidth - rightWidth - (_p->reviewPanel ? 2 : 1));
+    _p->topBar->leftButton()->setChecked(showLeft);
+    _p->topBar->rightButton()->setEnabled(_p->reviewPanel != nullptr);
+    _p->topBar->rightButton()->setChecked(showRight);
     _p->sidePanelLayoutApplying = true;
     if (_p->reviewPanel) {
         _p->horzSplitter->setSizes({0, leftWidth, centerWidth, rightWidth});

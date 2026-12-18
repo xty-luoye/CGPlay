@@ -14,6 +14,8 @@
 #include <QScrollArea>
 #include <QColor>
 #include <QPointer>
+#include <QToolButton>
+#include <QHash>
 
 namespace cgplay {
 
@@ -29,6 +31,10 @@ public:
     void setToolsWidget(QWidget* widget);
     void setSettingsWidget(QWidget* widget);
     void setCurrentTab(int index);
+    void applyReviewStyle();
+    void setMediaDetails(const QString& details);
+    void setPlaybackFrame(int frame);
+    void resetComposer();
 
 Q_SIGNALS:
     void jumpToFrame(int frame);
@@ -36,6 +42,8 @@ Q_SIGNALS:
     void annotationDeleted(const QString& annId);
     void annotationCommentEdited(const QString& annId, const QString& text);
     void createNoteRequested(const QString& text);
+    void replyRequested(const QString& id, const QString& text);
+    void statusRequested(const QString& id, int status);
     void toolSelected(const QString& toolName);
 
 protected:
@@ -54,7 +62,9 @@ private:
     void _onClick(QTreeWidgetItem* item, int col);
     void _deleteSelected();
     void _setSelectedCard(QFrame* card, bool emitSignal = true);
-    void _clearSelection();
+    void _syncHighlight(bool preferSelection = false);
+    void _revealSelectedCard();
+    bool _revealPending = false;
     void _applyCardStyle(QFrame* card, const QColor& statusColor, bool selected);
     void _requestCommentEdit(const QString& annId);
 
@@ -67,8 +77,25 @@ private:
     QComboBox*    _statusFilter  = nullptr;
     QComboBox*    _sortCombo     = nullptr;
     QBoxLayout*   _filterRow     = nullptr;
-    QVBoxLayout*  _toolsSectionLayout = nullptr;
+    QWidget* _filters = nullptr;
+    QLineEdit* _composer = nullptr;
+    QToolButton* _filterToggle = nullptr;
+    QPushButton* _send = nullptr;
+    QLabel* _metadata = nullptr;
+    QLabel* _media = nullptr;
+    QLabel* _listTitle = nullptr;
+    QHash<QString,int> _numbers;
+    QHash<int,QString> _firstAtFrame;
+    QHash<QString,int> _sourceRows;
+    QPushButton* _remove = nullptr;
+    QHash<QString,QFrame*> _byId;
+    QString _replyId;
+    QString _activeId;
+    void _updateMetadata();
+    void _submit();
+    void _beginReply(const QString& id, const QString& author);
     bool          _compactReview = false;
+    bool          _tiny = false;
     QScrollArea*  _scrollArea    = nullptr;
     QWidget*      _cardContainer = nullptr;
     QVBoxLayout*  _cardLayout    = nullptr;

@@ -18,6 +18,7 @@
 #include <QJsonObject>
 #include <QJsonArray>
 #include <algorithm>
+#include <utility>
 
 namespace cgplay {
 
@@ -28,6 +29,14 @@ constexpr int kMaxThumbnailJobs = 2;
 // All playlist models schedule on the GUI thread. Workers release their slots
 // independently of the lifetime of the originating window.
 QSemaphore thumbnailSlots(kMaxThumbnailJobs);
+
+using RowSpans = QList<QPair<int, int>>;
+
+void appendChangedRow(RowSpans& spans, int row)
+{
+    if (!spans.isEmpty() && spans.last().second + 1 == row) spans.last().second = row;
+    else spans.append(qMakePair(row, row));
+}
 
 bool previewSettingsEqual(
     const OcioManager::PreviewTransformSettings& a,
@@ -241,25 +250,20 @@ void PlaylistModel::addPaths(const QStringList& paths)
 
 void PlaylistModel::rebuildThumbnails(const OcioManager::PreviewTransformSettings& previewSettings)
 {
-    const bool hasMissingThumbnails = std::any_of(
-        _shots.begin(),
-        _shots.end(),
-        [](const ShotItem& shot) { return shot.thumbnail.isNull(); });
-    if (previewSettingsEqual(_previewSettings, previewSettings) && !hasMissingThumbnails) {
-        return;
+    if (!previewSettingsEqual(_previewSettings, previewSettings)) {
+        _cancelThumbnailJobs();
+        _previewSettings = previewSettings;
+        if (_shots.empty()) return;
+        for (auto& shot : _shots) shot.thumbnail = {};
+        Q_EMIT dataChanged(index(0), index(rowCount() - 1), {Qt::DecorationRole});
     }
 
-    _cancelThumbnailJobs();
-    _previewSettings = previewSettings;
-    if (_shots.empty()) {
-        return;
-    }
-
-    for (auto& shot : _shots) {
-        shot.thumbnail = {};
-    }
-    Q_EMIT dataChanged(index(0), index(static_cast<int>(_shots.size()) - 1), {Qt::DecorationRole});
+    // A missing source should not invalidate every other icon or interrupt
+    // an active decode. Pending probes enqueue their own thumbnails on success.
+    QSet<QString> scheduled;
     for (const auto& shot : _shots) {
+        if (!shot.thumbnail.isNull() || !shot.isMetadataReady() || scheduled.contains(shot.path)) continue;
+        scheduled.insert(shot.path);
         _scheduleThumbnail(shot.path);
     }
 }
@@ -408,6 +412,7 @@ int PlaylistModel::currentIndex() const { return _currentIndex; }
 void PlaylistModel::setStatusColor(int index, const QColor& color)
 {
     if (index < 0 || index >= static_cast<int>(_shots.size())) return;
+    if (!color.isValid() || _shots[index].statusColor == color) return;
     _shots[index].statusColor = color;
     Q_EMIT dataChanged(this->index(index), this->index(index), {StatusColorRole});
 }
@@ -515,6 +520,11 @@ void PlaylistModel::_startNextMetadata()
             }
             job->deleteLater();
             if (generation == _metadataGeneration) {
+                // A single completed request can own thousands of identical
+                // shots. Compute its shared values once, then notify by span.
+                const auto updated = outcome.succeeded() ? _buildShotItem(
+                    request.path, _previewSettings, request.fpsOverride, media.get()) : ShotItem{};
+                RowSpans changed;
                 for (int row : _rowsForPath(request.path)) {
                     if (row >= rowCount()) continue;
                     ShotItem& shot = _shots[static_cast<size_t>(row)];
@@ -522,8 +532,6 @@ void PlaylistModel::_startNextMetadata()
                     shot._metadataToken = 0;
                     shot._metadataReady = outcome.succeeded();
                     if (outcome.succeeded()) {
-                        const ShotItem updated = _buildShotItem(
-                            request.path, _previewSettings, request.fpsOverride, media.get());
                         shot.name = updated.name;
                         shot.format = updated.format;
                         shot.width = updated.width;
@@ -531,10 +539,15 @@ void PlaylistModel::_startNextMetadata()
                         shot.fps = updated.fps;
                         shot.firstFrame = updated.firstFrame;
                         shot.lastFrame = updated.lastFrame;
-                        Q_EMIT dataChanged(index(row), index(row));
                     }
+                    appendChangedRow(changed, row);
                 }
-                if (outcome.succeeded()) _queueThumbnail(request.path);
+                for (const auto& span : std::as_const(changed)) {
+                    if (generation != _metadataGeneration) break;
+                    Q_EMIT dataChanged(index(span.first), index(span.second));
+                }
+                if (generation == _metadataGeneration && outcome.succeeded() && !changed.isEmpty())
+                    _queueThumbnail(request.path);
             }
             _startNextMetadata();
         });
@@ -666,12 +679,17 @@ void PlaylistModel::_startThumbnail(const QString& path)
                 const QImage image = outcome.value.value<QImage>();
                 if (!image.isNull()) {
                     const QIcon icon(QPixmap::fromImage(image));
+                    RowSpans changed;
                     for (int row : _rowsForPath(path)) {
                         if (row >= rowCount()) continue;
                         ShotItem& shot = _shots[static_cast<size_t>(row)];
                         if (shot.path != path || !shot.thumbnail.isNull()) continue;
                         shot.thumbnail = icon;
-                        Q_EMIT dataChanged(index(row), index(row), {Qt::DecorationRole});
+                        appendChangedRow(changed, row);
+                    }
+                    for (const auto& span : std::as_const(changed)) {
+                        if (generation != _thumbnailGeneration) break;
+                        Q_EMIT dataChanged(index(span.first), index(span.second), {Qt::DecorationRole});
                     }
                 }
             }
@@ -723,14 +741,14 @@ QString PlaylistModel::_displayName(const QString& path)
 }
 
 // ─── v1.4 Session 序列化 ────────────────────────────────────────────────
-QJsonObject PlaylistModel::toJson() const
+static QJsonObject encodePlaylist(const std::vector<ShotItem>& shots, int selected)
 {
     QJsonObject root;
-    root["current_index"] = _currentIndex;
+    root["current_index"] = selected;
 
     QJsonArray arr;
     QJsonObject headers;
-    for (const auto& s : _shots) {
+    for (const auto& s : shots) {
         QJsonObject o;
         o["path"]        = s.path;
         o["name"]        = s.name;
@@ -760,9 +778,27 @@ QJsonObject PlaylistModel::toJson() const
     return root;
 }
 
+QJsonObject PlaylistModel::toJson() const
+{
+    return encodePlaylist(_shots, _currentIndex);
+}
+
+std::function<QJsonObject()> PlaylistModel::jsonSnapshot() const
+{
+    // Freeze row order, selection and metadata on the model's thread. Drop
+    // icon engines here so no GUI resource follows the snapshot to a worker.
+    auto copy = std::make_shared<std::vector<ShotItem>>(_shots);
+    for (auto& row : *copy) row.thumbnail = {};
+    std::shared_ptr<const std::vector<ShotItem>> rows = std::move(copy);
+    return [rows = std::move(rows), selected = _currentIndex] {
+        return encodePlaylist(*rows, selected);
+    };
+}
+
 bool PlaylistModel::validJson(const QJsonObject& root)
 {
-    if (!root["shots"].isArray()) return false;
+    if (!root["shots"].isArray() ||
+        (root.contains("otio_headers") && !root["otio_headers"].isObject())) return false;
     const auto rows = root["shots"].toArray();
     const int selected = root.value("current_index").isUndefined() ? -1 : root["current_index"].toInt(-2);
     if (selected < -1 || selected >= rows.size()) return false;
@@ -770,6 +806,14 @@ bool PlaylistModel::validJson(const QJsonObject& root)
         const auto o = value.toObject();
         const int first = o["first_frame"].toInt();
         const int last = o["last_frame"].toInt();
+        for (const auto* key : {"name", "format", "track_kind", "track_name"})
+            if (o.contains(key) && !o[key].isString()) return false;
+        for (const auto* key : {"width", "height"})
+            if (o.contains(key) && o[key].toInt(-1) < 0) return false;
+        for (const auto* key : {"metadata_ready", "otio_sequence"})
+            if (o.contains(key) && !o[key].isBool()) return false;
+        if ((o.contains("otio_track") && o["otio_track"].toInt(-2) < -1) ||
+            (o.contains("status_color") && !QColor(o["status_color"].toString()).isValid())) return false;
         if (o.contains("clip")) {
             const auto header = o.contains("timeline") ? o :
                 root["otio_headers"].toObject().value(QString::number(o["otio_track"].toInt(-1))).toObject();

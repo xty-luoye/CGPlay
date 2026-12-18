@@ -26,6 +26,8 @@ RUNNER = r'''
 #include <QJsonObject>
 #include <QScrollBar>
 #include <QTest>
+#include <QToolButton>
+#include <QMenu>
 #include <QVBoxLayout>
 #include <cstdio>
 #ifdef Q_OS_WIN
@@ -146,33 +148,44 @@ int main(int argc, char** argv)
                 ++customCount;
             }
         }
-        // Drive the actual dialogs through the offscreen Qt platform. A valid
-        // hit rectangle alone cannot prove that accepting a value still works.
-        int plusActions = 0;
-        const QColor chosen("#79b4cc");
-        for (auto* b : panel->findChildren<QPushButton*>()) {
-            if (b->text() != "+" || !b->isVisible()) continue;
-            hit &= host.childAt(b->mapTo(&host, b->rect().center())) == b;
+        auto* palette=tools->findChild<QToolButton*>("ReviewPalette");
+        auto* input=panel->findChild<QLineEdit*>("ReviewComposer");
+        auto* send=panel->findChild<QPushButton*>("ReviewSend");
+        auto* filter=panel->findChild<QToolButton*>("ReviewFilters");
+        auto* close=panel->findChild<QToolButton*>("ReviewClosePanel");
+        int plusActions=0;
+        if (palette && palette->menu() && input && send && filter && close) {
+            for (auto* button:{palette,filter,close})
+                hit &= host.childAt(button->mapTo(&host,button->rect().center()))==button;
+            for (auto* action:palette->menu()->actions()) {
+                const auto swatch=action->property("cgplay.annotationSwatch");
+                if (!swatch.isValid()) continue;
+                const int before=colorsSeen;
+                action->trigger();
+                states &= tools->currentColor()==swatch.value<QColor>() && colorsSeen==before+1 && action->isChecked();
+                ++swatchCount;
+            }
+            auto* custom=palette->menu()->findChild<QAction*>("ReviewCustomColor");
+            const QColor chosen("#79b4cc");
+            if (custom) {
+                ++customCount;
+                const int before=colorsSeen;
+                QTimer::singleShot(20, [&] {
+                    if (auto* picker=qobject_cast<QColorDialog*>(QApplication::activeModalWidget())) {
+                        picker->setCurrentColor(chosen);
+                        picker->accept();
+                    }
+                });
+                custom->trigger();
+                plusActions+=colorsSeen==before+1 && tools->currentColor()==chosen;
+            }
             requestedNote.clear();
-            const int before = colorsSeen;
-            bool isColor = tools->isAncestorOf(b);
-            QTimer answer;
-            answer.setSingleShot(true);
-            QObject::connect(&answer, &QTimer::timeout, &answer, [&] {
-                settle();
-                auto* dialog = QApplication::activeModalWidget();
-                if (auto* picker = qobject_cast<QColorDialog*>(dialog)) {
-                    picker->setCurrentColor(chosen);
-                    picker->accept();
-                } else if (auto* input = qobject_cast<QInputDialog*>(dialog)) {
-                    input->setTextValue(QStringLiteral("  复核批注  "));
-                    input->accept();
-                } else if (dialog) dialog->close();
-            });
-            answer.start(15);
-            QTest::mouseClick(b, Qt::LeftButton);
-            plusActions += isColor ? (colorsSeen == before + 1 && tools->currentColor() == chosen)
-                                   : requestedNote == QStringLiteral("复核批注");
+            input->setText(QStringLiteral("  复核批注  "));
+            hit &= host.childAt(send->mapTo(&host,send->rect().center()))==send;
+            QTest::mouseClick(send,Qt::LeftButton);
+            plusActions+=requestedNote==QStringLiteral("复核批注") && input->text().isEmpty();
+            if (!filter->isChecked()) QTest::mouseClick(filter,Qt::LeftButton);
+            settle();
         }
         auto* area = panel->findChild<QScrollArea*>();
         int filters = 0;
@@ -182,6 +195,8 @@ int main(int argc, char** argv)
             ++filters;
             filterFit &= combo->width() >= combo->minimumSizeHint().width();
         }
+        if (filter && filter->isChecked()) QTest::mouseClick(filter,Qt::LeftButton);
+        settle();
         bool cardFit = area && area->horizontalScrollBar()->maximum() == 0;
         bool longNoteFits = false;
         for (auto* label : panel->findChildren<QLabel*>()) {
@@ -203,7 +218,7 @@ int main(int argc, char** argv)
         const QString name = QStringLiteral("review_%1.png").arg(width);
         bool saved = host.grab().save(QDir(app.arguments().at(1)).filePath(name));
         bool ok = saved && versionMatches && preserved && fits && disjoint && hit && states && filters == 2 &&
-            filterFit && toolCount == 7 && swatchCount == 7 && customCount == 1 && plusActions == 2 && cardFit &&
+            filterFit && toolCount == 7 && swatchCount == 8 && customCount == 1 && plusActions == 2 && cardFit &&
             labels == 2 && longNoteFits && panel->width() == width;
         cases.append(QJsonObject{{"width",width},{"toolsWidth",tools->width()},{"toolsHeight",tools->height()},
             {"buttonCount",buttons.size()},{"plusActions",plusActions},{"filterFit",filterFit},{"cardFit",cardFit},{"hit",hit},
@@ -230,11 +245,113 @@ int main(int argc, char** argv)
     const bool restored = remaining.size() == 1 && remaining.first()->isVisible() &&
         remaining.first()->parentWidget()->property("annId").toString() == next.id;
     passed &= cleared && restored;
+    // A selection may arrive in the same event loop pass as the new cards.
+    // Check actual viewport coordinates, not isVisible() on scrolled children.
+    host.resize(218,380);
+    auto last = next;
+    last.id = "last";
+    last.frame = 100;
+    panel->refresh({last,note,next},75,30.);
+    panel->selectById(next.id);
+    settle();
+    auto* container=panel->findChild<QWidget*>("ReviewCards");
+    auto* view=container ? container->parentWidget() : nullptr;
+    auto revealed=[&](const QString& id) {
+        for (auto* frame:panel->findChildren<QFrame*>("ReviewCard")) {
+            if (!view || !frame->property("selected").toBool() || frame->property("annId").toString()!=id) continue;
+            const int top=frame->mapTo(view,QPoint()).y();
+            return top>=0 && top+qMin(frame->height(),view->height())<=view->height();
+        }
+        return false;
+    };
+    bool autoScroll=revealed(next.id);
+    panel->selectById(last.id);
+    settle();
+    autoScroll &= revealed(last.id);
+    host.resize(320,405);
+    settle();
+    autoScroll &= revealed(last.id);
+    panel->selectById(note.id);
+    settle();
+    autoScroll &= revealed(note.id);
+    passed &= autoScroll;
+    // Restoring a project seeks before the service publishes its annotations.
+    // Following a frame is visual only, so Delete must require a real selection.
+    int selections = 0, jumps = 0, deletions = 0;
+    QString deletedId;
+    QObject::connect(panel,&cgplay::ReviewPanel::annotationSelected,[&]{ ++selections; });
+    QObject::connect(panel,&cgplay::ReviewPanel::jumpToFrame,[&]{ ++jumps; });
+    QObject::connect(panel,&cgplay::ReviewPanel::annotationDeleted,
+        [&](const QString& id) { ++deletions; deletedId=id; });
+    auto* details = panel->findChild<QLabel*>("ReviewAnnotationDetails");
+    auto* remove = panel->findChild<QPushButton*>("annotationDeleteSelected");
+    auto* search = panel->findChild<QLineEdit*>("ReviewSearch");
+    auto* sort = panel->findChild<QComboBox*>("ReviewSort");
+    auto highlighted = [&] {
+        QStringList ids;
+        for (auto* card : panel->findChildren<QFrame*>("ReviewCard"))
+            if (!card->isHidden() && card->property("selected").toBool())
+                ids.append(card->property("annId").toString());
+        return ids.join(',');
+    };
+    panel->refresh({},0,30.);
+    panel->setPlaybackFrame(75);
+    panel->refresh({note,next,last},75,30.);
+    panel->selectById({});
+    settle();
+    QJsonArray followFailures;
+    auto checkFollow = [&](const char* step, bool ok) {
+        if (!ok) followFailures.append(QJsonObject{{"step",step},{"highlight",highlighted()},
+            {"details",details?details->text():QString{}},{"canDelete",remove && remove->isEnabled()},
+            {"selections",selections},{"jumps",jumps},{"deletions",deletions}});
+    };
+    checkFollow("restored", details && remove && search && sort && revealed(next.id) &&
+        highlighted()==next.id && !remove->isEnabled() && details->text().contains("00:00:02:15"));
+    if (remove && search && sort && details) {
+        remove->click();
+        panel->refresh({note,next,last},100,30.);
+        checkFollow("unchanged content", highlighted()==last.id && details->text().contains("00:00:03:10"));
+        panel->setPlaybackFrame(99);
+        checkFollow("no annotation", highlighted().isEmpty() && !details->text().contains("00:00:03:10"));
+        auto sibling = next;
+        sibling.id = "sibling";
+        sibling.comment = "same frame alternate";
+        sibling.createdTime = "2026-12-15 12:15";
+        panel->refresh({note,next,sibling,last},75,30.);
+        sort->setCurrentIndex(1);
+        settle();
+        checkFollow("same frame order", highlighted()==next.id && !remove->isEnabled());
+        panel->selectById(sibling.id);
+        checkFollow("explicit selection", highlighted()==sibling.id && remove->isEnabled());
+        search->setText("Scene_001");
+        settle();
+        checkFollow("filtered", highlighted().isEmpty() && !remove->isEnabled());
+        search->clear();
+        settle(); // Newly laid-out cards are shown on the next Qt event pass.
+        panel->setPlaybackFrame(30);
+        checkFollow("other frame", highlighted()==note.id && !remove->isEnabled());
+        panel->setPlaybackFrame(75);
+        checkFollow("return to sibling", highlighted()==sibling.id && remove->isEnabled());
+        panel->selectById({});
+        checkFollow("clear selection", highlighted()==next.id && !remove->isEnabled() &&
+            !selections && !jumps && !deletions);
+        settle();
+        for (auto* card:panel->findChildren<QFrame*>("ReviewCard")) {
+            if (card->property("annId").toString()!=next.id) continue;
+            QTest::mouseClick(card,Qt::LeftButton);
+            break;
+        }
+        checkFollow("mouse click", selections==1 && jumps==1 && remove->isEnabled());
+        remove->click();
+        checkFollow("delete", deletions==1 && deletedId==next.id);
+    }
+    const bool followsFrame = followFailures.isEmpty();
+    passed &= followsFrame;
     const bool background = host.testAttribute(Qt::WA_DontShowOnScreen) &&
         app.platformName() == QStringLiteral("offscreen");
     host.hide();
     settle();
-    QJsonObject report{{"clearedImmediately",cleared},{"restored",restored},{"cases",cases},{"visiblePlatformWindowsMax",maxVisible},{"backgroundMode",background},
+    QJsonObject report{{"followFailures",followFailures},{"followsFrameSafely",followsFrame},{"selectedCardInView",autoScroll},{"clearedImmediately",cleared},{"restored",restored},{"cases",cases},{"visiblePlatformWindowsMax",maxVisible},{"backgroundMode",background},
         {"qt",qVersion()},{"passed",passed && background && maxVisible == 0}};
     std::puts(QJsonDocument(report).toJson(QJsonDocument::Compact).constData());
     return report["passed"].toBool() ? 0 : 1;
@@ -283,6 +400,7 @@ class ResponsiveAnnotationTests(unittest.TestCase):
         self.assertEqual(len(report["cases"]), 12)
         self.assertTrue(report["clearedImmediately"])
         self.assertTrue(report["restored"])
+        self.assertTrue(report["followsFrameSafely"], report["followFailures"])
         self.assertEqual(result.returncode, 0, [case for case in report["cases"] if not case["passed"]])
         self.assertTrue(report["passed"])
 

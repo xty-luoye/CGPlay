@@ -1,6 +1,8 @@
 #pragma once
 // CGPlay TimelineWidget — 三轨Timeline: Marker + Thumbnail + Frame Scale
 #include <QWidget>
+#include "../annotation/ReviewIndex.h"
+class QToolButton;
 #include "ocio/OcioManager.h"
 #include <memory>
 
@@ -19,10 +21,16 @@ public:
     void setPreviewTransformSettings(const OcioManager::PreviewTransformSettings& settings);
     void setDisplaySeconds(bool enabled);
     bool displaySeconds() const;
+    QToolButton* detachProgressButton();
+    void setReviewMarkers(const QVector<review::Mark>& marks);
+    void setActiveReview(const QString& id);
+    void stepReview(int direction);
+    int reviewPosition(const QString& id) const;
 
 Q_SIGNALS:
     void droppedFile(const QString& path);
     void displaySecondsChanged(bool enabled);
+    void reviewRequested(const QString& id, int frame);
 
 protected:
     void resizeEvent(QResizeEvent*) override;

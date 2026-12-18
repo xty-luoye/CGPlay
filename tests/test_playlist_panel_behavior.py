@@ -28,13 +28,18 @@ PROBE = r'''
 #include <QScrollBar>
 #include <QThreadPool>
 #include <QToolButton>
+#include <QMenu>
 #include <QUrl>
 
 // Keep I/O out of the measurement. Real asynchronous probes are covered by
 // test_playlist_async_contract and the application playback smoke.
 namespace cgplay {
-bool OtioImporter::importToModel(const QString&, PlaylistModel*) {return false;}
-bool OtioExporter::exportToFile(const QString&, PlaylistModel*, const QString&) {return false;}
+void OtioImporter::importAsync(const QString&, PlaylistModel*, std::function<void(bool)> done) {
+    if (done) done(false);
+}
+void OtioExporter::exportAsync(const QString&, PlaylistModel*, std::function<void(QString)> done) {
+    if (done) done(QStringLiteral("OTIO I/O disabled in panel test"));
+}
 bool ReviewExport::isStillImage(const QString& path) {return path.endsWith(".exr");}
 bool MediaProbe::isVideoPath(const QString&) {return true;}
 bool MediaProbe::isStillImagePath(const QString&) {return false;}
@@ -118,7 +123,9 @@ int main(int argc, char** argv) {
     bool fits = title != nullptr;
     bool captures = true;
     QJsonArray layouts;
-    for (int width : {160, 220, 320, 144, 435}) {
+    // Vary both dimensions around the scrollbar thresholds. With four rows,
+    // a viewport-based calculation would oscillate between 74 and 103 pixels.
+    for (int width : {160, 187, 220, 320, 144, 435, 168, 174, 175, 205, 211, 212, 250, 254, 256, 257, 320}) {
         panel.resize(width,540);
         for (int pass=0;pass<5;++pass) app.processEvents();
         const QRect first = list->visualRect(proxy->index(0,0));
@@ -134,9 +141,16 @@ int main(int argc, char** argv) {
             fits &= rect.width()>=16 && panel.rect().contains(rect);
             buttons.append(rect);
         }
-        fits &= panel.width()==width && buttons.size()==6 && first.width()==available && scroll==0 &&
+        fits &= panel.width()==width && buttons.size()==3 &&
+            panel.findChild<QToolButton*>("PlaylistActions")->menu()->actions().size()>=9 &&
+            panel.findChild<QToolButton*>("PlaylistSort")->menu()->actions().size()==2 && first.width()==available && scroll==0 &&
             titleWidth>=textWidth && search->width()>=90 && filter->width()>=80 &&
-            (width<190 ? first.height()>=160 : width<250 ? first.height()>=135 : first.height()<105);
+            first.height() == (list->width()<175 ? 162 : list->width()<212 ? 65 : list->width()<257 ? 74 : 103);
+        const auto settledWidth = list->viewport()->width();
+        const int settledRange = list->verticalScrollBar()->maximum();
+        for (int pass=0;pass<5;++pass) app.processEvents();
+        fits &= settledWidth == list->viewport()->width() && settledRange == list->verticalScrollBar()->maximum() &&
+            first.height() == list->visualRect(proxy->index(0,0)).height();
         layouts.append(QJsonObject{{"width",panel.width()},{"rowWidth",first.width()},
              {"available",available},{"rowHeight",first.height()},{"scroll",scroll},
              {"title",titleWidth},{"text",textWidth},{"buttons",int(buttons.size())},
@@ -157,8 +171,42 @@ int main(int argc, char** argv) {
     model->sort(true);
     result["sortKeepsSelectionAndPendingOpen"]=desc && pending.isValid() && pending.row()==1 &&
         model->currentIndex()==1 && panel.currentShotIndex()==1;
+    auto saved = model->toJson();
     model->clear();
     result["clearInvalidatesPendingOpen"]=!pending.isValid();
+    // Session restore sets the playing row in a model reset. It must be in
+    // view even if the narrow panel was hidden, without selecting or opening it.
+    const int opensBeforeRestore = activations;
+    auto settle = [&] { for (int pass=0; pass<5; ++pass) app.processEvents(); };
+    auto inView = [&](int row) {
+        const auto item = proxy->index(row,0);
+        const auto rect = list->visualRect(item);
+        return item.isValid() && rect.isValid() && list->viewport()->rect().contains(rect) &&
+            item.data(Qt::BackgroundRole).isValid();
+    };
+    panel.resize(187,382);
+    settle();
+    saved["current_index"]=3;
+    model->fromJson(saved);
+    settle();
+    result["restoredPlayingRowVisible"] = inView(3) && selection->selectedIndexes().isEmpty();
+    list->scrollToTop();
+    model->setStatusColor(3,QColor("#3498db"));
+    settle();
+    result["manualScrollPreserved"] = list->verticalScrollBar()->value()==0 && !inView(3);
+    panel.hide();
+    panel.resize(320,800);
+    model->fromJson(saved);
+    settle();
+    panel.resize(187,382);
+    panel.show();
+    settle();
+    result["reopenedPlayingRowVisible"] = inView(3) && selection->selectedIndexes().isEmpty();
+    model->fromJson(saved);
+    model->setCurrentIndex(0);
+    settle();
+    result["latestPlayingRowWins"] = inView(0) && activations==opensBeforeRestore;
+    model->clear();
     int rowsAtSequence=-1;
     QObject::connect(&panel,&PlaylistPanel::sequenceImportRequested,[&](const QString&){
         rowsAtSequence=model->rowCount();

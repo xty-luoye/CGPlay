@@ -926,7 +926,8 @@ QJsonArray MainWindow::_runSettingsSmokeChecks()
     QJsonArray themeCaptures;
     bool themePassed = themeMode != nullptr;
     if (themeMode) {
-        for (const QString& mode : {QStringLiteral("dark"), QStringLiteral("light"), QStringLiteral("custom")}) {
+        for (const QString& mode : {QStringLiteral("dark"), QStringLiteral("light"), QStringLiteral("glass"),
+                                    QStringLiteral("highContrast"), QStringLiteral("custom")}) {
             themeMode->setCurrentIndex(themeMode->findData(mode));
             settleSettings();
             const QString capture = outputDir.filePath(QStringLiteral("settings_theme_%1.png").arg(mode));
@@ -934,7 +935,14 @@ QJsonArray MainWindow::_runSettingsSmokeChecks()
             themePassed = themePassed && saved && qApp->property("cgplay.themeMode").toString() == mode &&
                 dialog->styleSheet() == qApp->property("cgplay.settingsDialogStyleSheet").toString() &&
                 dialog->styleSheet().contains(qApp->property("cgplay.dialogColor").toString());
-            themeCaptures.append(QJsonObject{{"theme", mode}, {"capture", capture}});
+            auto* play = _p->playbackBar ? _p->playbackBar->playBtn() : nullptr;
+            const QString buttonCapture = outputDir.filePath(QStringLiteral("play_theme_%1.png").arg(mode));
+            const bool primary = play && play->size() == QSize(48, 48) && play->iconSize() == QSize(28, 28) &&
+                play->toolButtonStyle() == Qt::ToolButtonIconOnly && !play->icon().isNull() &&
+                play->styleSheet().contains(QStringLiteral("border-radius:24px")) && play->grab().save(buttonCapture);
+            themePassed = themePassed && primary;
+            themeCaptures.append(QJsonObject{{"theme", mode}, {"capture", capture},
+                {"playButton", buttonCapture}, {"primaryStyle", primary}});
         }
     }
     add(QStringLiteral("Settings theme changes remain live"), themePassed, {{"captures", themeCaptures}});

@@ -1,12 +1,15 @@
 ﻿// CGPlay AnnotationManager.cpp
 
 #include "AnnotationManager.h"
+#include "AnnotationCodec.h"
+#include "annotation/api/IAnnotationViewBridge.h"
 
 #include "common/core/ServiceLocator.h"
 #include "common/events/api/EventTypes.h"
 #include "common/events/api/IEventBus.h"
 
 #include <QJsonArray>
+#include <utility>
 
 namespace cgplay {
 
@@ -17,11 +20,11 @@ AnnotationManager::AnnotationManager(QObject* parent)
 QString AnnotationManager::add(const AnnotationItem& ann)
 {
     auto item = ann;
-    if (item.id.isEmpty()) {
-        item.id = QUuid::createUuid().toString(QUuid::WithoutBraces).left(8);
+    if (item.id.trimmed().isEmpty() || get(item.id)) {
+        do { item.id = QUuid::createUuid().toString(QUuid::WithoutBraces).left(8); } while (get(item.id));
     }
     _annotations.append(item);
-    _pushUndo("add", item.id);
+    _pushUndo({Edit::Add, {{_annotations.size() - 1, item}}});
     _notify();
     return item.id;
 }
@@ -30,7 +33,7 @@ bool AnnotationManager::remove(const QString& annId)
 {
     for (int i = 0; i < _annotations.size(); ++i) {
         if (_annotations[i].id == annId) {
-            _pushUndo("remove", QVariant::fromValue(_annotations[i]));
+            _pushUndo({Edit::Remove, {{i, _annotations[i]}}});
             _annotations.removeAt(i);
             _notify();
             return true;
@@ -41,16 +44,16 @@ bool AnnotationManager::remove(const QString& annId)
 
 bool AnnotationManager::removeAtFrame(int frame)
 {
-    bool removed = false;
-    for (int i = _annotations.size() - 1; i >= 0; --i) {
-        if (_annotations[i].frame == frame) {
-            _pushUndo("remove", QVariant::fromValue(_annotations[i]));
-            _annotations.removeAt(i);
-            removed = true;
-        }
+    UndoEntry removed{Edit::Remove, {}};
+    for (qsizetype i = 0; i < _annotations.size(); ++i) {
+        const auto& item = _annotations.at(i);
+        if (item.frame == frame) removed.items.append(IndexedItem{i, item});
     }
-    if (removed) _notify();
-    return removed;
+    if (removed.items.isEmpty()) return false;
+    _pushUndo(std::move(removed));
+    _annotations.removeIf([frame](const AnnotationItem& item) { return item.frame == frame; });
+    _notify();
+    return true;
 }
 
 bool AnnotationManager::update(const QString& annId, const AnnotationItem& newAnn)
@@ -69,7 +72,7 @@ bool AnnotationManager::update(const QString& annId, const AnnotationItem& newAn
             _annotations[i].status  = newAnn.status;
             _annotations[i].assignee = newAnn.assignee;
 
-            _pushUndo("update", QVariant::fromValue(oldState));
+            _pushUndo({Edit::Update, {{i, oldState}}});
             _notify();
             return true;
         }
@@ -124,9 +127,9 @@ void AnnotationManager::clear()
 }
 
 // ─── Undo / Redo ───────────────────────────────────────────────────────────────
-void AnnotationManager::_pushUndo(const QString& opType, const QVariant& data)
+void AnnotationManager::_pushUndo(UndoEntry entry)
 {
-    _undoStack.append({opType, data});
+    _undoStack.append(std::move(entry));
     if (_undoStack.size() > kMaxUndo)
         _undoStack.removeFirst();
     _redoStack.clear(); // new action resets redo history
@@ -134,84 +137,33 @@ void AnnotationManager::_pushUndo(const QString& opType, const QVariant& data)
 
 bool AnnotationManager::undo()
 {
-    if (_undoStack.isEmpty()) return false;
-
-    auto entry = _undoStack.takeLast();
-    if (entry.opType == "add") {
-        // Undo add: remove by id
-        QString id = entry.data.toString();
-        for (int i = 0; i < _annotations.size(); ++i) {
-            if (_annotations[i].id == id) {
-                _redoStack.append({"add", QVariant::fromValue(_annotations[i])});
-                _annotations.removeAt(i);
-                _notify();
-                return true;
-            }
-        }
-    } else if (entry.opType == "remove") {
-        // Undo remove: restore full item
-        AnnotationItem restored = entry.data.value<AnnotationItem>();
-        if (restored.isValid()) {
-            _annotations.append(restored);
-            _redoStack.append({"remove", restored.id});
-            _notify();
-            return true;
-        }
-        return false;
-    } else if (entry.opType == "update") {
-        const AnnotationItem old = entry.data.value<AnnotationItem>();
-        const QString id = old.id;
-        for (auto& a : _annotations) {
-            if (a.id == id) {
-                _redoStack.append({"update", QVariant::fromValue(a)});
-                a = old;
-                _notify();
-                return true;
-            }
-        }
-    }
-    return false;
+    return _applyHistory(false);
 }
 
 bool AnnotationManager::redo()
 {
-    if (_redoStack.isEmpty()) return false;
+    return _applyHistory(true);
+}
 
-    auto entry = _redoStack.takeLast();
-    if (entry.opType == "add") {
-        _annotations.append(entry.data.value<AnnotationItem>());
-        _undoStack.append({"add", _annotations.last().id});
-        if (_undoStack.size() > kMaxUndo)
-            _undoStack.removeFirst();
-        _notify();
-        return true;
-    } else if (entry.opType == "remove") {
-        QString id = entry.data.toString();
-        for (int i = 0; i < _annotations.size(); ++i) {
-            if (_annotations[i].id == id) {
-                _undoStack.append({"remove", QVariant::fromValue(_annotations[i])});
-                if (_undoStack.size() > kMaxUndo)
-                    _undoStack.removeFirst();
-                _annotations.removeAt(i);
-                _notify();
-                return true;
-            }
-        }
-    } else if (entry.opType == "update") {
-        const AnnotationItem newState = entry.data.value<AnnotationItem>();
-        const QString id = newState.id;
-        for (auto& a : _annotations) {
-            if (a.id == id) {
-                _undoStack.append({"update", QVariant::fromValue(a)});
-                a = newState;
-                if (_undoStack.size() > kMaxUndo)
-                    _undoStack.removeFirst();
-                _notify();
-                return true;
-            }
-        }
+bool AnnotationManager::_applyHistory(bool redo)
+{
+    auto& source = redo ? _redoStack : _undoStack;
+    auto& target = redo ? _undoStack : _redoStack;
+    if (source.isEmpty()) return false;
+    auto entry = source.takeLast();
+    // The drawing order is part of the review. All replacements clear both
+    // stacks, so each operation can replay its original, ordered positions.
+    if (entry.edit == Edit::Update) {
+        for (auto& row : entry.items) std::swap(_annotations[row.index], row.item);
+    } else if ((entry.edit == Edit::Add) == redo) {
+        for (const auto& row : std::as_const(entry.items)) _annotations.insert(row.index, row.item);
+    } else {
+        for (auto it = entry.items.crbegin(); it != entry.items.crend(); ++it)
+            _annotations.removeAt(it->index);
     }
-    return false;
+    target.append(std::move(entry));
+    _notify();
+    return true;
 }
 
 void AnnotationManager::clearUndoStack()
@@ -287,9 +239,13 @@ bool AnnotationManager::updateAnnotationComment(const QString& annotationId, con
         return false;
     }
 
+    if (ann->comment == text) return true;
     AnnotationItem updated = *ann;
     updated.comment = text;
-    if (!updated.comments.isEmpty()) {
+    // Legacy reviews can mirror the primary text into a single history
+    // record. Never overwrite a separate reply when editing the parent.
+    if (updated.comments.size()==1 && updated.comments.first().text==ann->comment &&
+        updated.comments.first().author==ann->author) {
         updated.comments.last().text = text;
     }
     return update(annotationId, updated);
@@ -304,6 +260,11 @@ QString AnnotationManager::createNote(const QString& text)
     ann.status = ReviewStatus::Open;
     ann.color = _currentToolColor;
     ann.points.append(QPointF(0.5, 0.5));
+    if (const auto* view = ServiceLocator::getService<IAnnotationViewBridge>()) {
+        ann.frame = std::max(0, view->currentFrame());
+        if (view->mediaWidth() > 0 && view->mediaHeight() > 0)
+            ann.points[0] = QPointF(view->mediaWidth() * 0.5, view->mediaHeight() * 0.5);
+    }
     return addAnnotation(ann);
 }
 
@@ -313,7 +274,8 @@ void AnnotationManager::selectAnnotation(const QString& annotationId)
         return;
     }
     _selectedAnnotationId = annotationId;
-    _notify();
+    _notify(false);
+    Q_EMIT selectionChanged(_selectedAnnotationId);
 }
 
 QString AnnotationManager::selectedAnnotationId() const
@@ -327,7 +289,7 @@ void AnnotationManager::setTool(int tool)
         return;
     }
     _currentTool = tool;
-    _notify();
+    _notify(false);
 }
 
 int AnnotationManager::currentTool() const
@@ -341,7 +303,7 @@ void AnnotationManager::setToolColor(const QColor& color)
         return;
     }
     _currentToolColor = color;
-    _notify();
+    _notify(false);
 }
 
 QColor AnnotationManager::currentToolColor() const
@@ -356,81 +318,13 @@ QString AnnotationManager::sessionKey() const
 
 void AnnotationManager::serializeInto(QJsonObject& root) const
 {
-    QJsonArray annArr;
-    for (const auto& a : _annotations) {
-        QJsonObject ao;
-        ao["id"] = a.id;
-        ao["frame"] = a.frame;
-        ao["type"] = static_cast<int>(a.type);
-        ao["color"] = a.color.name(QColor::HexArgb);
-        ao["author"] = a.author;
-        ao["created"] = a.createdTime;
-        ao["comment"] = a.comment;
-        ao["status"] = static_cast<int>(a.status);
-        ao["assignee"] = a.assignee;
-
-        QJsonArray pts;
-        for (const auto& p : a.points) {
-            pts.append(QJsonArray{ p.x(), p.y() });
-        }
-        ao["points"] = pts;
-
-        QJsonArray comments;
-        for (const auto& c : a.comments) {
-            QJsonObject co;
-            co["author"] = c.author;
-            co["text"] = c.text;
-            co["time"] = c.time;
-            co["status"] = static_cast<int>(c.status);
-            co["assignee"] = c.assignee;
-            comments.append(co);
-        }
-        ao["comments"] = comments;
-        annArr.append(ao);
-    }
-    root[sessionKey()] = annArr;
+    root[sessionKey()] = AnnotationCodec::encode(_annotations);
 }
 
 void AnnotationManager::deserializeFrom(const QJsonObject& root)
 {
-    if (!root.contains(sessionKey())) {
-        return;
-    }
-
-    clear();
-    const QJsonArray annArr = root.value(sessionKey()).toArray();
-    for (const auto& v : annArr) {
-        const QJsonObject ao = v.toObject();
-        AnnotationItem a;
-        a.id = ao["id"].toString();
-        a.frame = ao["frame"].toInt(0);
-        a.type = static_cast<AnnotationType>(ao["type"].toInt(0));
-        a.color = QColor(ao["color"].toString());
-        a.author = ao["author"].toString("user");
-        a.createdTime = ao["created"].toString();
-        a.comment = ao["comment"].toString();
-        a.status = static_cast<ReviewStatus>(ao["status"].toInt(0));
-        a.assignee = ao["assignee"].toString("Other");
-
-        const QJsonArray pts = ao["points"].toArray();
-        for (const auto& p : pts) {
-            const QJsonArray xy = p.toArray();
-            a.points.append(QPointF(xy[0].toDouble(), xy[1].toDouble()));
-        }
-
-        const QJsonArray comments = ao["comments"].toArray();
-        for (const auto& cv : comments) {
-            const QJsonObject co = cv.toObject();
-            Comment c;
-            c.author = co["author"].toString();
-            c.text = co["text"].toString();
-            c.time = co["time"].toString();
-            c.status = static_cast<ReviewStatus>(co["status"].toInt(0));
-            c.assignee = co["assignee"].toString();
-            a.comments.append(c);
-        }
-        add(a);
-    }
+    QVector<AnnotationItem> items;
+    if (AnnotationCodec::decode(root.value(sessionKey()), &items)) fromList(items);
 }
 
 // ─── Private ───────────────────────────────────────────────────────────────────
@@ -447,10 +341,15 @@ void AnnotationManager::_rebuildFrameLookupCache() const
     _annotationsByFrameDirty = false;
 }
 
-void AnnotationManager::_notify()
+void AnnotationManager::_notify(bool edited)
 {
-    _annotationsByFrameDirty = true;
-    Q_EMIT dataChanged();
+    if (edited) {
+        if (!_selectedAnnotationId.isEmpty() && !std::as_const(*this).get(_selectedAnnotationId))
+            _selectedAnnotationId.clear();
+        _annotationsByFrameDirty = true;
+        Q_EMIT dataChanged();
+    }
+    // Brush and selection events still refresh the overlay and review panel.
     if (auto* eventBus = ServiceLocator::getService<IEventBus>()) {
         eventBus->publish(AnnotationChangedEvent{ _annotations });
     }

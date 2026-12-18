@@ -163,10 +163,14 @@ struct MainWindow::Private
     std::shared_ptr<UpdateTransferState> updateDownloadState;
     QString verifiedUpdateVersion;
     std::shared_ptr<UpdateInstallResult> verifiedUpdateInstaller;
+    // One explicit install request, separate from the reusable verified download.
+    std::shared_ptr<UpdateInstallResult> installOnClose;
     bool leftVisible = true;
     bool rightVisible = true;
-    int lastLeftPanelWidth = 160;
-    int lastRightPanelWidth = 160;
+    int lastLeftPanelWidth = 321;
+    int lastRightPanelWidth = 373;
+    bool sideWidthsCustom = false;
+    int lastLayoutWidth = -1;
     QAction* leftPanelAction = nullptr;
     QAction* rightPanelAction = nullptr;
     int activeSidePanel = 2;

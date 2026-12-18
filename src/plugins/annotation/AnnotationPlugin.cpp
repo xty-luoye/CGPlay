@@ -9,7 +9,6 @@
 #include "common/events/api/EventTypes.h"
 #include "common/events/api/IEventBus.h"
 #include "core/playback/api/IPlaybackService.h"
-#include "core/session/api/ISessionService.h"
 #include "plugins/api/HostExtensionPoints.h"
 #include "viewer/api/IOverlayProvider.h"
 
@@ -24,7 +23,6 @@ namespace cgplay {
 namespace {
 
 constexpr int kDefaultTool = 0;
-const QColor kDefaultColor(255, 0, 0);
 
 void logAnnotationPluginEvent(const QString& event, const QJsonObject& details = {})
 {
@@ -54,6 +52,10 @@ void AnnotationPlugin::initialize()
     _initialized = true;
     _eventBus = ServiceLocator::getService<IEventBus>();
     _annotationManager = ServiceLocator::getSharedService<AnnotationManager>().get();
+    if (_annotationManager) {
+        _currentColor = _annotationManager->currentToolColor();
+        _currentTool = _annotationManager->currentTool();
+    }
     logAnnotationPluginEvent(
         QStringLiteral("initialize.begin"),
         QJsonObject{
@@ -88,12 +90,12 @@ void AnnotationPlugin::initialize()
     _subscriptions.push_back(
         _eventBus->subscribe<AnnotationChangedEvent>([this](const AnnotationChangedEvent& event) {
             Q_UNUSED(event);
+            if (_annotationManager) _selectedAnnotationId = _annotationManager->selectedAnnotationId();
             _bindOverlay();
             _syncToolbarState();
             _syncPanelState();
-            if (auto* sessionService = ServiceLocator::getService<ISessionService>()) {
-                sessionService->markDirty();
-            }
+            // SessionManager observes content edits directly. This event also
+            // covers brush and selection changes that are not project data.
         }));
     _subscriptions.push_back(
         _eventBus->subscribe<ActiveViewChangedEvent>([this](const ActiveViewChangedEvent& event) {
@@ -336,17 +338,7 @@ bool AnnotationPlugin::updateAnnotationComment(const QString& annotationId, cons
     if (!_annotationManager || annotationId.isEmpty()) {
         return false;
     }
-    const auto* ann = _annotationManager->get(annotationId);
-    if (!ann) {
-        return false;
-    }
-
-    AnnotationItem updated = *ann;
-    updated.comment = text;
-    if (!updated.comments.isEmpty()) {
-        updated.comments.last().text = text;
-    }
-    const bool updatedOk = _annotationManager->update(annotationId, updated);
+    const bool updatedOk = _annotationManager->updateAnnotationComment(annotationId,text);
     logAnnotationAction(
         QStringLiteral("annotation.commentUpdated"),
         QJsonObject{
@@ -363,13 +355,13 @@ QString AnnotationPlugin::createNote(const QString& text)
     AnnotationItem ann;
     ann.frame = _viewBridge ? _viewBridge->currentFrame() : 0;
     ann.type = AnnotationType::Point;
-    ann.color = kDefaultColor;
+    ann.color = _currentColor;
     ann.comment = text;
     ann.author = QString::fromUtf8("用户");
     ann.status = ReviewStatus::Open;
-    if (_viewBridge) {
-        ann.points.append(QPointF(_viewBridge->mediaWidth() * 0.5, _viewBridge->mediaHeight() * 0.5));
-    }
+    ann.points.append(_viewBridge
+        ? QPointF(_viewBridge->mediaWidth() * 0.5, _viewBridge->mediaHeight() * 0.5)
+        : QPointF(0.5, 0.5));
     const QString id = addAnnotation(ann);
     logAnnotationAction(
         QStringLiteral("annotation.noteCreated"),
@@ -448,89 +440,17 @@ QString AnnotationPlugin::sessionKey() const
 
 void AnnotationPlugin::serializeInto(QJsonObject& root) const
 {
-    if (!_annotationManager) {
-        return;
-    }
-
-    QJsonArray annArr;
-    for (const auto& a : _annotationManager->all()) {
-        QJsonObject ao;
-        ao["id"] = a.id;
-        ao["frame"] = a.frame;
-        ao["type"] = static_cast<int>(a.type);
-        ao["color"] = a.color.name(QColor::HexArgb);
-        ao["author"] = a.author;
-        ao["created"] = a.createdTime;
-        ao["comment"] = a.comment;
-        ao["status"] = static_cast<int>(a.status);
-        ao["assignee"] = a.assignee;
-
-        QJsonArray pts;
-        for (const auto& p : a.points) {
-            pts.append(QJsonArray{ p.x(), p.y() });
-        }
-        ao["points"] = pts;
-
-        QJsonArray comments;
-        for (const auto& c : a.comments) {
-            QJsonObject co;
-            co["author"] = c.author;
-            co["text"] = c.text;
-            co["time"] = c.time;
-            co["status"] = static_cast<int>(c.status);
-            co["assignee"] = c.assignee;
-            comments.append(co);
-        }
-        ao["comments"] = comments;
-        annArr.append(ao);
-    }
-    root[sessionKey()] = annArr;
+    if (_annotationManager) _annotationManager->serializeInto(root);
 }
 
 void AnnotationPlugin::deserializeFrom(const QJsonObject& root)
 {
-    if (!_annotationManager || !root.contains(sessionKey())) {
-        return;
-    }
-
-    _annotationManager->clear();
-    const QJsonArray annArr = root.value(sessionKey()).toArray();
-    for (const auto& v : annArr) {
-        const QJsonObject ao = v.toObject();
-        AnnotationItem a;
-        a.id = ao["id"].toString();
-        a.frame = ao["frame"].toInt(0);
-        a.type = static_cast<AnnotationType>(ao["type"].toInt(0));
-        a.color = QColor(ao["color"].toString());
-        a.author = ao["author"].toString("user");
-        a.createdTime = ao["created"].toString();
-        a.comment = ao["comment"].toString();
-        a.status = static_cast<ReviewStatus>(ao["status"].toInt(0));
-        a.assignee = ao["assignee"].toString("Other");
-
-        const QJsonArray pts = ao["points"].toArray();
-        for (const auto& p : pts) {
-            const QJsonArray xy = p.toArray();
-            a.points.append(QPointF(xy[0].toDouble(), xy[1].toDouble()));
-        }
-
-        const QJsonArray comments = ao["comments"].toArray();
-        for (const auto& cv : comments) {
-            const QJsonObject co = cv.toObject();
-            Comment c;
-            c.author = co["author"].toString();
-            c.text = co["text"].toString();
-            c.time = co["time"].toString();
-            c.status = static_cast<ReviewStatus>(co["status"].toInt(0));
-            c.assignee = co["assignee"].toString();
-            a.comments.append(c);
-        }
-        _annotationManager->add(a);
-    }
+    if (!_annotationManager || !root.contains(sessionKey())) return;
+    _annotationManager->deserializeFrom(root);
     logAnnotationAction(
         QStringLiteral("annotation.deserialize"),
         QJsonObject{
-            { QStringLiteral("count"), annArr.size() },
+            { QStringLiteral("count"), _annotationManager->count() },
             { QStringLiteral("viewId"), runtimeBoundViewId() }
         });
 }
@@ -654,6 +574,8 @@ void AnnotationPlugin::_connectPanelSignals(ReviewPanel* panel)
     panel->setProperty("cgplay.annotationActionsBound", true);
     QObject::connect(panel, &ReviewPanel::jumpToFrame, panel, [this](int frame) {
         if (auto* playback = ServiceLocator::getService<IPlaybackService>()) {
+            if (!playback->isValid() || frame < 0 || frame >= playback->totalFrames()) return;
+            playback->pause();
             playback->seekToFrame(frame);
         }
     });

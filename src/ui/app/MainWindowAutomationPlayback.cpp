@@ -84,7 +84,7 @@ QJsonArray MainWindow::_runPlaybackInteractionSmokeChecks(const QString& mediaPa
     auto* bar = _p->playbackBar;
     auto* timeline = _p->timeline;
     auto* viewer = _p->viewer.data();
-    if (!playback || !playback->isValid() || !bar || !timeline || !viewer) {
+    if (!playback || !playback->isValid() || !bar || !bar->playBtn() || !_p->topBar || !timeline || !viewer) {
         add("Playback interaction ready", false);
         return results;
     }
@@ -116,6 +116,59 @@ QJsonArray MainWindow::_runPlaybackInteractionSmokeChecks(const QString& mediaPa
 
     auto* playlistView = _p->playlist->findChild<QListView*>();
     auto* transport = bar->playBtn();
+    const QString evidence = qEnvironmentVariable("CGPLAY_SMOKE_EVIDENCE_DIR");
+    auto* title = _p->topBar;
+    const QFileInfo initialFile(mediaPath);
+    auto* bitrate = statusBar()->findChild<QLabel*>(QStringLiteral("ReviewBitrate"));
+    const auto bitrateLabel = [bitrate] { return bitrate ? bitrate->text() : QString(); };
+    const QString initialBitrate = bitrateLabel();
+    const QString unknownBitrate = QStringLiteral("码率: --");
+    const bool bitrateVisible = bitrate && bitrate == _p->lblBitrate && bitrate->isVisibleTo(this) &&
+        bitrate->width() >= bitrate->sizeHint().width() && statusBar()->rect().contains(bitrate->geometry()) &&
+        _p->lblCodec->geometry().right() < bitrate->x() && bitrate->geometry().right() < _p->lblOcio->x();
+    add("Status bar shows bitrate between codec and OCIO", bitrateVisible &&
+        initialBitrate.startsWith(QStringLiteral("码率: ")) &&
+        (initialBitrate.endsWith(QStringLiteral(" Mbps")) || initialBitrate.endsWith(QStringLiteral(" kbps"))),
+        {{"text", initialBitrate}, {"visible", bitrateVisible}, {"codecRight", _p->lblCodec->geometry().right()},
+         {"left", bitrate ? bitrate->x() : -1}, {"right", bitrate ? bitrate->geometry().right() : -1},
+         {"ocioLeft", _p->lblOcio->x()}});
+    add("Standalone title identifies the opened file",
+        title->accessibleName() == initialFile.fileName() &&
+        title->accessibleDescription() == QDir::toNativeSeparators(_p->currentPath) &&
+        title->toolTip() == title->accessibleDescription(),
+        {{"title", title->accessibleName()}});
+    // Sample the rendered button, not its declared theme. A later style pass
+    // can change the surface, size or alignment without changing the icon.
+    QJsonArray playCaptures;
+    const auto checkGlyph = [&](const QString& label, bool playing) {
+        if (evidence.isEmpty()) return false;
+        const QImage image = transport->grab().toImage();
+        if (image.isNull()) return false;
+        const int x = image.width() / 2, y = image.height() / 2;
+        const int offset = qRound(transport->iconSize().width() * image.devicePixelRatio() / 6.0);
+        if (offset <= 0 || x + offset >= image.width()) return false;
+        const auto luminance = [](QColor color) {
+            const auto linear = [](double v) {
+                return v <= 0.04045 ? v / 12.92 : std::pow((v + 0.055) / 1.055, 2.4);
+            };
+            return linear(color.redF()) * 0.2126 + linear(color.greenF()) * 0.7152 +
+                linear(color.blueF()) * 0.0722;
+        };
+        const auto bg = image.pixelColor(x, image.height() / 6);
+        const auto contrast = [&](int column) {
+            const double a = luminance(bg), b = luminance(image.pixelColor(column, y));
+            return (qMax(a, b) + 0.05) / (qMin(a, b) + 0.05);
+        };
+        const double center = contrast(x);
+        const double bars = qMin(contrast(x - offset), contrast(x + offset));
+        const QString path = QDir(evidence).filePath(label + ".png");
+        playCaptures.append(QJsonObject{{"capture", path}, {"centerContrast", center},
+            {"barsContrast", bars}, {"action", transport->accessibleName()}, {"surface", bg.name()}});
+        return image.save(path) && transport->isEnabled() && !transport->isCheckable() &&
+            (playback->playbackState() != 0) == playing &&
+            transport->accessibleName() == (playing ? QStringLiteral("暂停") : QStringLiteral("播放")) &&
+            (playing ? bars >= 4.45 && center < 1.5 : center >= 4.45);
+    };
     bar->setNavigationStep(true, 1);
     const int total = playback->totalFrames();
     const auto wrapped = [total](int frame) { return (frame % total + total) % total; };
@@ -128,9 +181,29 @@ QJsonArray MainWindow::_runPlaybackInteractionSmokeChecks(const QString& mediaPa
          {"playbackState", playback->playbackState()}});
     playbackInteractionKey(transport, Qt::Key_Space);
     const bool firstSpacePaused = playback->playbackState() == 0;
+    const bool pausedGlyph = checkGlyph("transport_space_paused", false);
     playbackInteractionKey(transport, Qt::Key_Space);
     add("First-open Space works on transport", firstSpacePaused && playback->playbackState() == 1,
         {{"receiver", "PlaybackBarPlayToggle"}, {"playbackState", playback->playbackState()}});
+    const bool playingGlyph = checkGlyph("transport_space_playing", true);
+    const QPointF point(transport->rect().center());
+    const QPointF global(transport->mapToGlobal(point));
+    QEnterEvent enter(point, transport->mapTo(window(), point), global);
+    QApplication::sendEvent(transport, &enter);
+    const bool hoverGlyph = checkGlyph("transport_hover", true);
+    QMouseEvent press(QEvent::MouseButtonPress, point, global, Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(transport, &press);
+    const bool downGlyph = checkGlyph("transport_pressed", true);
+    QMouseEvent release(QEvent::MouseButtonRelease, point, global, Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+    QApplication::sendEvent(transport, &release);
+    QEvent leave(QEvent::Leave);
+    QApplication::sendEvent(transport, &leave);
+    const bool clickPause = checkGlyph("transport_click_paused", false);
+    transport->click();
+    const bool clickPlay = checkGlyph("transport_click_playing", true);
+    add("Play and pause glyphs follow Space and button clicks",
+        pausedGlyph && playingGlyph && hoverGlyph && downGlyph && clickPause && clickPlay, {{"captures", playCaptures}});
+    playCaptures = {};
 
     playback->setSpeed(playback->fps() * 1.5);
     playback->reverse();
@@ -317,7 +390,7 @@ QJsonArray MainWindow::_runPlaybackInteractionSmokeChecks(const QString& mediaPa
         break;
     }
 
-    auto* progress = timeline->findChild<QToolButton*>(QStringLiteral("TimelineProgressDisplay"));
+    auto* progress = bar->findChild<QToolButton*>(QStringLiteral("TimelineProgressDisplay"));
     auto* timeDisplay = bar->findChild<QToolButton*>(QStringLiteral("PlaybackBarTimeDisplay"));
     bar->setDisplaySeconds(false);
     timeline->setDisplaySeconds(false);
@@ -331,7 +404,6 @@ QJsonArray MainWindow::_runPlaybackInteractionSmokeChecks(const QString& mediaPa
     add("Timeline and transport display units stay synchronized", frameDisplay && secondsDisplay &&
         !bar->displaySeconds() && !timeline->displaySeconds());
 
-    const QString evidence = qEnvironmentVariable("CGPLAY_SMOKE_EVIDENCE_DIR");
     {
         TimelineWidget narrowTimeline(_p->playbackCtrl);
         narrowTimeline.setAttribute(Qt::WA_DontShowOnScreen);
@@ -342,6 +414,9 @@ QJsonArray MainWindow::_runPlaybackInteractionSmokeChecks(const QString& mediaPa
         playback->seekToFrame(total - 1);
         settlePlaybackInteraction();
         auto* narrowProgress = narrowTimeline.findChild<QToolButton*>(QStringLiteral("TimelineProgressDisplay"));
+        const bool endGlyph = checkGlyph("transport_last_frame", false);
+        add("Last frame retains a readable play action", endGlyph && playback->currentFrame() == total - 1,
+            {{"frame", playback->currentFrame() + 1}, {"total", total}, {"captures", playCaptures}});
         const QString expectedProgress = QStringLiteral("%1 / %2 秒")
             .arg(formatFrameSeconds(total - 1, playback->fps()), formatFrameSeconds(total, playback->fps()));
         const bool complete = narrowProgress && narrowProgress->text() == expectedProgress &&
@@ -519,6 +594,9 @@ QJsonArray MainWindow::_runPlaybackInteractionSmokeChecks(const QString& mediaPa
         _openFileWithMediaInfo(sequencePath, sequenceFps, MediaProbe::probe(sequencePath, sequenceFps));
         settlePlaybackInteraction();
         QJsonObject sequenceTrials = loopBoundarySeeks();
+        add("Image sequence clears the previous bitrate", playback->isValid() &&
+            _p->currentPath == sequencePath && bitrateLabel() == unknownBitrate,
+            {{"text", bitrateLabel()}, {"source", sequencePath}});
         double sourceStart = 0.0;
 #if CGPLAY_HAS_TLRENDER
         if (const auto player = playback->player())
@@ -653,10 +731,17 @@ QJsonArray MainWindow::_runPlaybackInteractionSmokeChecks(const QString& mediaPa
         if (!playback->isValid() || !currentVideoMatches()) dropVideo();
 
         const auto generationBefore = _p->mediaGenerationId;
+        const QString titleBeforeMissing = title->accessibleName();
+        const QString bitrateBeforeMissing = bitrateLabel();
+        const QString detailsBeforeMissing = title->toolTip();
         const QString missing = QDir(qEnvironmentVariable("CGPLAY_SMOKE_EVIDENCE_DIR"))
             .absoluteFilePath(QStringLiteral("missing-playlist-item.mp4"));
         openFile(missing);
         const bool finishedMissing = waitForOpen();
+        add("Missing input keeps the previous title", finishedMissing &&
+            titleBeforeMissing == QFileInfo(otherVideo).fileName() &&
+            title->accessibleName() == titleBeforeMissing && title->toolTip() == detailsBeforeMissing,
+            {{"title", title->accessibleName()}});
         add("Missing input retains the active media session", finishedMissing && !QFileInfo::exists(missing) &&
             _p->mediaGenerationId == generationBefore && _p->currentPath == otherVideo &&
             currentVideoMatches() && playback->isValid() && model->currentIndex() == original,
@@ -683,6 +768,86 @@ QJsonArray MainWindow::_runPlaybackInteractionSmokeChecks(const QString& mediaPa
             model->currentIndex() == opening.row() && _p->playlist->currentShotIndex() == opening.row() &&
             playback->isValid() && currentVideoMatches(),
             {{"rowBeforeSort", beforeSort}, {"rowAfterSort", opening.row()}, {"active", model->currentIndex()}});
+
+        // Exercise the real SessionManager connected to this window. Use only
+        // the smoke output directory for Save As and project restoration.
+        const QDir dir(evidence);
+        auto* session = dynamic_cast<SessionManager*>(_p->sessionMgr);
+        const QString project = dir.absoluteFilePath(QStringLiteral("review.one.cgsession"));
+        const QString renamed = dir.absoluteFilePath(QStringLiteral("review.two.cgsession"));
+        const auto hasDetails = [&](const QString& path, const QString& media) {
+            const QString paths = media.isEmpty() ? path : path + QLatin1Char('\n') + media;
+            return title->toolTip() == QDir::toNativeSeparators(paths) &&
+                title->accessibleDescription() == title->toolTip();
+        };
+        playback->pause();
+        const bool saved = session && !evidence.isEmpty() && session->save(project);
+        const QString firstTitle = title->accessibleName();
+        const QString firstBitrate = bitrateLabel();
+        const QString unit = _p->performanceService
+            ? _p->performanceService->bitrateDisplayUnit() : QStringLiteral("auto");
+        const QString expectedBitrate = QStringLiteral("码率: %1").arg(MediaProbe::probe(otherVideo).bitrateText(unit));
+        const bool firstDetails = hasDetails(project, otherVideo);
+        const auto firstImage = title->grab().toImage();
+        int alternate = -1;
+        for (int i = 0; i < model->shotCount(); ++i) {
+            if (QFileInfo(model->shotAt(i).path).absoluteFilePath() == initialFile.absoluteFilePath()) {
+                alternate = i;
+                break;
+            }
+        }
+        const bool switched = alternate >= 0 && activateRow(alternate) && waitForOpen() &&
+            QFileInfo(_p->currentPath).absoluteFilePath() == initialFile.absoluteFilePath();
+        playback->pause();
+        const QString secondTitle = title->accessibleName();
+        const QString secondBitrate = bitrateLabel();
+        const auto secondImage = title->grab().toImage();
+        add("Project title follows the active playlist shot", saved && switched &&
+            firstTitle == QFileInfo(otherVideo).fileName() && secondTitle == initialFile.fileName() &&
+            firstDetails && hasDetails(project, _p->currentPath) &&
+            firstImage != secondImage && firstImage.save(dir.filePath("title_first.png")) &&
+            secondImage.save(dir.filePath("title_second.png")),
+            {{"before", firstTitle}, {"after", secondTitle}, {"row", alternate}});
+        const bool savedAs = saved && session->save(renamed);
+        const QString afterSaveAs = title->accessibleName();
+        const auto renamedImage = title->grab().toImage();
+        add("Save As changes title details without adding a project prefix",
+            savedAs && afterSaveAs == secondTitle && hasDetails(renamed, _p->currentPath) &&
+            renamedImage == secondImage && renamedImage.save(dir.filePath("title_renamed.png")),
+            {{"title", afterSaveAs}, {"details", title->toolTip()}});
+        _closeCurrentMedia();
+        const QString afterClose = title->accessibleName();
+        const QString closedBitrate = bitrateLabel();
+        const bool projectOnly = hasDetails(renamed, {});
+        bool newSession = false;
+        for (auto* action : findChildren<QAction*>()) {
+            if (action->text() != QStringLiteral("新建会话")) continue;
+            action->trigger();
+            newSession = true;
+            break;
+        }
+        const bool cleared = newSession && title->accessibleName().isEmpty() &&
+            title->accessibleDescription().isEmpty() && title->toolTip().isEmpty();
+        const QString newBitrate = bitrateLabel();
+        const bool loading = saved && session->load(project);
+        QElapsedTimer restoreTimer;
+        restoreTimer.start();
+        while (loading && session->isRestoring() && restoreTimer.elapsed() < 10000)
+            settlePlaybackInteraction(20);
+        add("Save As close new and restore keep title identity", savedAs && cleared &&
+            afterSaveAs == initialFile.fileName() && projectOnly && afterClose == QFileInfo(renamed).completeBaseName() &&
+            loading && !session->isRestoring() && currentVideoMatches() && title->accessibleName() == firstTitle &&
+            hasDetails(project, otherVideo),
+            {{"savedAs", afterSaveAs}, {"closed", afterClose}, {"newCleared", cleared},
+             {"restored", title->accessibleName()}, {"actualMedia", _p->currentPath}});
+        add("Bitrate follows playlist switch close and restore", saved && switched && savedAs &&
+            finishedMissing && bitrateBeforeMissing == expectedBitrate && firstBitrate == expectedBitrate &&
+            secondBitrate == initialBitrate && closedBitrate == unknownBitrate && newSession &&
+            newBitrate == unknownBitrate && loading && !session->isRestoring() && currentVideoMatches() &&
+            bitrateLabel() == expectedBitrate,
+            {{"initial", initialBitrate}, {"beforeMissing", bitrateBeforeMissing}, {"first", firstBitrate},
+             {"second", secondBitrate}, {"closed", closedBitrate}, {"new", newBitrate},
+             {"restored", bitrateLabel()}, {"expected", expectedBitrate}, {"unit", unit}});
     } else {
         add("Viewer drop second-video fixture", false, {{"path", otherVideo}});
     }
@@ -696,11 +861,14 @@ QJsonArray MainWindow::_runPlaybackInteractionSmokeChecks(const QString& mediaPa
         const auto previousColor = toolbar->currentColor();
         auto* tabs = panel->findChild<QTabWidget*>();
         const int previousTab = tabs ? tabs->currentIndex() : 0;
-        const bool panelHidden = panel->isHidden();
+        const bool previousLeft = _p->leftVisible, previousRight = _p->rightVisible;
+        const int previousActive = _p->activeSidePanel;
         const bool toolbarHidden = toolbar->isHidden();
         // Give the central viewer its minimum width even at the widest test point.
         resize(qMax(width(), 1840), qMax(height(), 860));
-        panel->show();
+        // A collapsed panel is still visible to Qt at zero width. Open it
+        // through the action so the checkbox and the splitter stay in sync.
+        if (!_p->topBar->rightButton()->isChecked()) _p->topBar->rightButton()->click();
         panel->setCurrentTab(0);
         toolbar->show();
         settlePlaybackInteraction(60);
@@ -723,12 +891,17 @@ QJsonArray MainWindow::_runPlaybackInteractionSmokeChecks(const QString& mediaPa
         playback->pause();
         playback->seekToFrame(qMin(5, playback->totalFrames() - 1));
         settlePlaybackInteraction(80);
-        // Deliver the accepted dialog values through the actual panel signals.
-        // Calling the service directly would miss duplicate host/plugin connections.
+        // Exercise the actual composer. Duplicate host and plugin bindings
+        // must never insert two annotations or two undo records.
         const QString initial = QStringLiteral("核对高光和边缘");
         const QString comment = QStringLiteral("检查边缘与高光  Scene_001_very_long_path_to_review.mov");
-        const bool sent = service && QMetaObject::invokeMethod(panel, "createNoteRequested",
-            Qt::DirectConnection, Q_ARG(QString, initial));
+        auto* composer = panel->findChild<QLineEdit*>("ReviewComposer");
+        auto* submit = panel->findChild<QPushButton*>("ReviewSend");
+        const bool sent = service && composer && submit && composer->isVisibleTo(panel) && submit->isVisibleTo(panel);
+        if (sent) {
+            composer->setText(initial);
+            submit->click();
+        }
         const auto id = service ? service->selectedAnnotationId() : QString();
         const auto commentForId = [&]() -> QString {
             if (service) {
@@ -756,7 +929,7 @@ QJsonArray MainWindow::_runPlaybackInteractionSmokeChecks(const QString& mediaPa
         for (int width : {160, 320, 144, 435, 294, 160}) {
             auto sizes = _p->horzSplitter->sizes();
             const int right = _p->horzSplitter->indexOf(panel);
-            const int center = _p->horzSplitter->indexOf(_p->centerSplitter);
+            const int center = _p->horzSplitter->indexOf(_p->viewerShell);
             if (right < 0 || center < 0) { fit = false; break; }
             sizes[center] += sizes[right] - width;
             sizes[right] = width;
@@ -781,21 +954,29 @@ QJsonArray MainWindow::_runPlaybackInteractionSmokeChecks(const QString& mediaPa
                     activated += toolbar->currentColor() == color.value<QColor>();
                 }
             }
-            // Inherited padding can hide the glyph while the button still accepts clicks.
-            int visiblePlusSigns = 0;
-            for (auto* button : panel->findChildren<QPushButton*>()) {
-                if (button->text() != QStringLiteral("+") || !button->isVisibleTo(panel)) continue;
-                reachable &= panel->childAt(button->mapTo(panel, button->rect().center())) == button;
+            auto* palette = toolbar->findChild<QToolButton*>("ReviewPalette");
+            auto* send = panel->findChild<QPushButton*>("ReviewSend");
+            auto* close = panel->findChild<QToolButton*>("ReviewClosePanel");
+            int visibleIcons = 0;
+            for (auto* button : QList<QAbstractButton*>{palette,send,close}) {
+                if (!button || !button->isVisibleTo(panel)) { reachable=false; continue; }
+                reachable &= panel->childAt(button->mapTo(panel,button->rect().center()))==button;
                 const auto image = button->grab().toImage();
-                int light = 0, dark = 255;
-                for (int y = image.height() / 4; y < 3 * image.height() / 4; ++y) {
-                    for (int x = image.width() / 4; x < 3 * image.width() / 4; ++x) {
-                        const int value = qGray(image.pixel(x, y));
-                        light = qMax(light, value);
-                        dark = qMin(dark, value);
-                    }
+                int light=0,dark=255;
+                for(int y=0;y<image.height();++y) for(int x=0;x<image.width();++x) {
+                    const int value=qGray(image.pixel(x,y));
+                    light=qMax(light,value);
+                    dark=qMin(dark,value);
                 }
-                visiblePlusSigns += light - dark >= 40;
+                visibleIcons+=light-dark>=40;
+            }
+            if (palette && palette->menu()) {
+                for (auto* action:palette->menu()->actions()) {
+                    const auto color=action->property("cgplay.annotationSwatch");
+                    if (!color.isValid()) continue;
+                    action->trigger();
+                    activated+=toolbar->currentColor()==color.value<QColor>() && action->isChecked();
+                }
             }
             bool cardFit = false;
             for (auto* tc : panel->findChildren<QLabel*>("annotationTimecode")) {
@@ -816,10 +997,10 @@ QJsonArray MainWindow::_runPlaybackInteractionSmokeChecks(const QString& mediaPa
             cardsFit &= cardFit && ids == expectedIds;
             const auto capture = QDir(evidence).filePath(QStringLiteral("review_%1.png").arg(width));
             const bool saved = !evidence.isEmpty() && panel->grab().save(capture);
-            fit &= saved && reachable && visiblePlusSigns == 2 && activated == 14 &&
-                rects.size() == 15 && std::abs(panel->width() - width) <= 1;
+            fit &= saved && reachable && visibleIcons == 3 && activated == 15 &&
+                rects.size() == 7 && std::abs(panel->width() - width) <= 1;
             measured.append(QJsonObject{{"requested",width},{"actual",panel->width()},
-                {"activated",activated},{"visiblePlusSigns",visiblePlusSigns},{"capture",capture},{"saved",saved},
+                {"activated",activated},{"visibleIcons",visibleIcons},{"capture",capture},{"saved",saved},
                 {"cardFit",cardFit},{"visibleCards",int(ids.size())},
                 {"buttons",int(rects.size())},{"reachable",reachable},{"height",toolbar->height()}});
         }
@@ -848,6 +1029,239 @@ QJsonArray MainWindow::_runPlaybackInteractionSmokeChecks(const QString& mediaPa
             service && service->selectedAnnotationId() == id && beforeClick != noteFrame &&
                 noteFrame >= 0 && sourceFrame() == noteFrame,
             {{"before",beforeClick},{"target",noteFrame},{"actual",sourceFrame()}});
+        if (created && edited && noteFrame >= 0) {
+            const auto clickAt = [](QWidget* target, QPoint p) {
+                if (!target || !target->rect().contains(p)) return false;
+                const auto global = target->mapToGlobal(p);
+                QMouseEvent press(QEvent::MouseButtonPress, p, global, Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+                QMouseEvent release(QEvent::MouseButtonRelease, p, global, Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+                QApplication::sendEvent(target, &press);
+                QApplication::sendEvent(target, &release);
+                settlePlaybackInteraction(60);
+                return true;
+            };
+            const auto cardFor = [panel](const QString& target) -> QWidget* {
+                for (auto* c : panel->findChildren<QFrame*>("ReviewCard"))
+                    if (c->isVisibleTo(panel) && c->property("annId").toString() == target) return c;
+                return nullptr;
+            };
+            const auto selected = [&](const QString& target) {
+                auto* card = cardFor(target);
+                return card && card->property("selected").toBool() && service->selectedAnnotationId() == target;
+            };
+            auto sizes = _p->horzSplitter->sizes();
+            const int right = _p->horzSplitter->indexOf(panel);
+            const int center = _p->horzSplitter->indexOf(_p->viewerShell);
+            if (right >= 0 && center >= 0) {
+                sizes[center] += sizes[right] - 373;
+                sizes[right] = 373;
+                _p->horzSplitter->setSizes(sizes);
+            }
+            playback->pause();
+            bar->setDisplaySeconds(false);
+            service->selectAnnotation({});
+            playback->seekToFrame(0);
+            settlePlaybackInteraction();
+            auto* film = timeline->findChild<QWidget*>("ReviewFilmstrip");
+            const int markX = timeline->reviewPosition(id);
+            const auto clickMark = [&] {
+                if (!film || markX < 0) return false;
+                return clickAt(film, QPoint(markX - film->x(), film->height() < 86 ? 25 : 33));
+            };
+            const bool jumped = clickMark() && selected(id) && sourceFrame() == noteFrame &&
+                playback->playbackState() == 0 && timeDisplay && progress &&
+                timeDisplay->text() == formatFrameTimecode(noteFrame, playback->fps()) &&
+                progress->text() == QStringLiteral("%1 / %2 帧").arg(noteFrame+1).arg(playback->totalFrames());
+            add("Review marker selects the card and seeks with a one-based counter", jumped,
+                {{"x",markX},{"target",noteFrame},{"sourceFrame",sourceFrame()},
+                 {"counter",progress ? progress->text() : QString()},{"time",timeDisplay ? timeDisplay->text() : QString()}});
+            // The loadable plugin owns its own copy of the overlay metaobject.
+            // Hit-test the real widget through the viewer's public mapper.
+            auto* overlay = viewer->findChild<QWidget*>("ReviewOverlay");
+            auto* eye = findChild<QToolButton*>("ViewerReviewVisibility");
+            const auto* item = _annoMgr ? _annoMgr->get(id) : nullptr;
+            const int oldReplies = item ? int(item->comments.size()) : -1;
+            const QPoint anchor = overlay && item && !item->points.isEmpty() ?
+                viewer->imageToWidget(item->points.first(),viewer->mediaW(),viewer->mediaH()).toPoint() : QPoint(-1,-1);
+            service->selectAnnotation({});
+            toolbar->setTool(AnnotationToolbar::Circle);
+            settlePlaybackInteraction();
+            const bool badge = overlay && overlay->isVisibleTo(this) && clickAt(overlay, anchor) &&
+                selected(id) && service->count() == originalIds.size() + 1;
+            if (eye) eye->click();
+            const bool off = eye && !eye->isChecked() && overlay && overlay->isHidden();
+            if (eye) eye->click();
+            const bool on = eye && eye->isChecked() && overlay && overlay->isVisibleTo(this);
+            add("Review badge click selects without drawing and visibility is reversible", badge && off && on,
+                {{"badge",badge},{"hidden",off},{"restored",on},{"x",anchor.x()},{"y",anchor.y()}});
+            auto* card = cardFor(id);
+            auto* reply = card ? card->findChild<QToolButton*>("ReviewReply") : nullptr;
+            const QString answer = QStringLiteral("复核：仅高光通过");
+            const auto replies = [&] {
+                const auto* parent = _annoMgr->get(id);
+                return parent ? int(parent->comments.size()) : -1;
+            };
+            if (reply) {
+                reply->click();
+                composer->setText(answer);
+                playbackInteractionKey(composer, Qt::Key_Return);
+            }
+            settlePlaybackInteraction(40);
+            const bool replied = reply && replies() == oldReplies+1 && service->count() == originalIds.size()+1 &&
+                commentForId() == comment && _annoMgr->get(id)->comments.constLast().text == answer;
+            const bool undoReply = replied && service->undo() && replies() == oldReplies;
+            const bool redoReply = undoReply && service->redo() && replies() == oldReplies+1;
+            add("Review replies preserve the parent and support undo redo", replied && undoReply && redoReply,
+                {{"replied",replied},{"undone",undoReply},{"redone",redoReply},{"count",replies()}});
+            settlePlaybackInteraction(40);
+            card = cardFor(id);
+            auto* status = card ? card->findChild<QToolButton*>("ReviewStatus") : nullptr;
+            if (status) status->click();
+            const bool statusOnce = status && _annoMgr->get(id) && _annoMgr->get(id)->status == ReviewStatus::InProgress;
+            const bool undoStatus = statusOnce && service->undo() && _annoMgr->get(id)->status == ReviewStatus::Open;
+            const auto* info=panel->findChild<QLabel*>("ReviewAnnotationDetails");
+            const auto* media=panel->findChild<QLabel*>("ReviewMediaDetails");
+            panel->setCurrentTab(1);
+            const bool details = info && media && info->isVisibleTo(panel) && media->isVisibleTo(panel) &&
+                media->text().contains(QString::number(playback->totalFrames())) && info->text().contains(comment) &&
+                info->text().contains(formatFrameTimecode(noteFrame,playback->fps()));
+            panel->setCurrentTab(0);
+            add("Review status and metadata follow the selected annotation", statusOnce && undoStatus && details,
+                {{"found",bool(status)},{"once",statusOnce},{"undo",undoStatus},{"metadata",details}});
+            composer->setText(QStringLiteral("同帧的第二条批注"));
+            submit->click();
+            const auto secondId = service->selectedAnnotationId();
+            const bool sameFrame = !secondId.isEmpty() && secondId != id && timeline->reviewPosition(secondId) == markX;
+            const bool cycle = sameFrame && clickMark() && selected(id) && clickMark() && selected(secondId);
+            auto* previous = findChild<QAction*>("ReviewPrevious");
+            auto* next = findChild<QAction*>("ReviewNext");
+            if (previous) previous->trigger();
+            const bool previousOk = previous && selected(id);
+            if (next) next->trigger();
+            const bool nextOk = next && selected(secondId);
+            service->selectAnnotation({});
+            settlePlaybackInteraction(35);
+            auto* followed = cardFor(id);
+            auto* removeSelection = panel->findChild<QPushButton*>("annotationDeleteSelected");
+            const bool visualOnly = followed && followed->property("selected").toBool() &&
+                service->selectedAnnotationId().isEmpty() && removeSelection && !removeSelection->isEnabled();
+            if (next) next->trigger();
+            const bool nextFromFrame = next && selected(secondId) && sourceFrame() == noteFrame;
+            auto* filters = panel->findChild<QToolButton*>("ReviewFilters");
+            auto* search = panel->findChild<QLineEdit*>("ReviewSearch");
+            if (filters && !filters->isChecked()) filters->click();
+            if (search) search->setText(QStringLiteral("仅高光通过"));
+            settlePlaybackInteraction(40);
+            const bool filtered = filters && search && cardFor(id) && !cardFor(secondId) &&
+                timeline->reviewPosition(secondId) == markX;
+            if (filters && filters->isChecked()) filters->click();
+            settlePlaybackInteraction(40);
+            const bool restored = cardFor(secondId) && selected(secondId);
+            add("Review stacked markers cycle by identity and reply filtering preserves numbers",
+                cycle && previousOk && nextOk && visualOnly && nextFromFrame && filtered && restored,
+                {{"sameFrame",sameFrame},{"cycle",cycle},{"previous",previousOk},{"next",nextOk},
+                 {"visualOnly",visualOnly},{"nextFromFrame",nextFromFrame},{"filtered",filtered},{"restored",restored}});
+            if (!secondId.isEmpty() && secondId != id && !originalIds.contains(secondId))
+                service->removeAnnotation(secondId);
+            service->selectAnnotation(id);
+            auto* close = panel->findChild<QToolButton*>("ReviewClosePanel");
+            auto* focus = _p->topBar->focusButton();
+            auto* toggle = _p->topBar->rightButton();
+            auto* left = _p->topBar->leftButton();
+            auto* strip = viewer->findChild<QWidget*>("ViewerDisplayStrip");
+            if (close) close->click();
+            settlePlaybackInteraction(60);
+            const bool closed = close && !toggle->isChecked() && !panel->width();
+            if (!toggle->isChecked()) toggle->click();
+            if (!left->isChecked()) left->click();
+            settlePlaybackInteraction(60);
+            const bool reopened = toggle->isChecked() && panel->width() > 0;
+            focus->click();
+            settlePlaybackInteraction(60);
+            const bool focused = focus->isChecked() && !panel->width() && !_p->playlist->width() &&
+                strip && strip->isHidden() && timeline->width()==bar->width();
+            playbackInteractionKey(viewer,Qt::Key_Escape);
+            settlePlaybackInteraction(60);
+            const bool unfocused = !focus->isChecked() && panel->width()>0 && _p->playlist->width()>0 &&
+                strip && !strip->isHidden();
+            auto* shotSearch = _p->playlist->findChild<QLineEdit*>("PlaylistSearch");
+            playbackInteractionKey(viewer, Qt::Key_Slash);
+            const bool searchFocused = shotSearch && focusWidget()==shotSearch;
+            viewer->setFocus();
+            add("Review panel close restore focus Escape and slash search", closed && reopened && focused && unfocused && searchFocused,
+                {{"closed",closed},{"reopened",reopened},{"focused",focused},{"restored",unfocused},{"search",searchFocused}});
+            auto* ev = viewer->findChild<QLineEdit*>("ViewerExposure");
+            const float initialEV = _p->ocioManager ? _p->ocioManager->exposure() : 0.f;
+            bool evCommit = false, evCancel = false;
+            QString evInput, evCommitted;
+            if (ev && _p->ocioManager && ev->isEnabled()) {
+                ev->setFocus();
+                ev->selectAll();
+                ev->insert(QStringLiteral("0.75"));
+                evInput = ev->text();
+                playbackInteractionKey(ev,Qt::Key_Return);
+                evCommitted = ev->text();
+                evCommit = std::abs(_p->ocioManager->exposure() - .75f) < .001f;
+                ev->setFocus();
+                ev->selectAll();
+                ev->insert(QStringLiteral("-1.5"));
+                playbackInteractionKey(ev, Qt::Key_Escape);
+                evCancel = ev->text() == QStringLiteral("0.75") && std::abs(_p->ocioManager->exposure() - .75f) < .001f;
+                _p->ocioManager->setExposure(initialEV);
+            }
+            auto* volume = bar->findChild<QSlider*>("PlaybackBarInlineVolume");
+            const float beforeVolume = playback->getVolume();
+            if (volume) volume->setValue(420);
+            settlePlaybackInteraction(90);
+            const bool slider = volume && std::abs(playback->getVolume()-.42f)<.002f;
+            playback->setVolume(beforeVolume);
+            auto* first = bar->findChild<QToolButton*>("PlaybackBarGotoStart");
+            auto* last = bar->findChild<QToolButton*>("PlaybackBarGotoEnd");
+            playback->seekToFrame(noteFrame);
+            settlePlaybackInteraction(40);
+            service->selectAnnotation(id);
+            const bool selectedBeforeSeek = selected(id) && sourceFrame() == noteFrame && noteFrame != 0;
+            const int beforeDelete = service->count();
+            if (first) first->click();
+            // A paused native seek commits before the next Qt frame notification.
+            // Send Delete in that very event turn, then check normal idle delivery.
+            const bool atStart = first && sourceFrame()==0;
+            const bool nativeReadback = playback->currentFrame() == 0;
+            const bool beforeNotification = !service->selectedAnnotationId().isEmpty();
+            playbackInteractionKey(this, Qt::Key_Delete);
+            const bool preserved = service->count() == beforeDelete && _annoMgr->get(id);
+            if (!preserved && !_annoMgr->get(id)) service->undo();
+            playback->seekToFrame(noteFrame);
+            settlePlaybackInteraction(160);
+            service->selectAnnotation(id);
+            if (first) first->click();
+            QElapsedTimer selectionWait;
+            selectionWait.start();
+            while (!service->selectedAnnotationId().isEmpty() && selectionWait.elapsed() < 1000)
+                settlePlaybackInteraction(20);
+            const bool released = service->selectedAnnotationId().isEmpty();
+            playbackInteractionKey(this, Qt::Key_Delete);
+            settlePlaybackInteraction(50);
+            const bool safeAfterTick = service->count() == beforeDelete && _annoMgr->get(id);
+            add("Review seek releases the previous frame's delete target",
+                selectedBeforeSeek && atStart && nativeReadback && preserved && released && safeAfterTick,
+                {{"selectedBeforeSeek",selectedBeforeSeek},{"from",noteFrame},{"atStart",atStart},
+                 {"beforeNotification",beforeNotification},{"nativeReadback",nativeReadback},{"released",released},
+                 {"before",beforeDelete},{"after",service->count()},{"immediate",preserved},{"afterTick",safeAfterTick}});
+            if (!safeAfterTick && !_annoMgr->get(id)) service->undo();
+            if (last) last->click();
+            settlePlaybackInteraction(60);
+            const bool atEnd = last && sourceFrame()==playback->totalFrames()-1;
+            add("Review exposure edit cancel inline volume and endpoints", evCommit && evCancel && slider && atStart && atEnd,
+                {{"commit",evCommit},{"cancel",evCancel},{"volume",slider},{"start",atStart},{"end",atEnd},
+                 {"input",evInput},{"updated",evCommitted},{"enabled",ev && ev->isEnabled()}});
+            playback->seekToFrame(noteFrame);
+            settlePlaybackInteraction(60);
+            service->selectAnnotation(id);
+            panel->selectById(id);
+        } else {
+            add("Review workspace interaction preconditions", false);
+        }
         auto* remove = panel->findChild<QPushButton*>("annotationDeleteSelected");
         if (remove && edited && service->selectedAnnotationId() == id) remove->click();
         const bool removed = edited && remove && commentForId().isEmpty() &&
@@ -869,11 +1283,19 @@ QJsonArray MainWindow::_runPlaybackInteractionSmokeChecks(const QString& mediaPa
         toolbar->setTool(previousTool);
         panel->setCurrentTab(previousTab);
         toolbar->setVisible(!toolbarHidden);
-        panel->setVisible(!panelHidden);
+        _p->leftVisible = previousLeft;
+        _p->rightVisible = previousRight;
+        _p->activeSidePanel = previousActive;
         resize(previousWindow);
+        _applyAdaptiveSidePanelLayout(true);
         _p->horzSplitter->setSizes(previousSizes);
         settlePlaybackInteraction(50);
         add("Review toolbar controls stay reachable across splitter widths", fit, {{"widths",measured}});
+        add("Review restores the initial sidebars and current title",
+            _p->topBar->rightButton()->isChecked() == previousRight &&
+            _p->topBar->leftButton()->isChecked() == previousLeft &&
+            title->accessibleName() == QFileInfo(_p->currentPath).fileName(),
+            {{"left", previousLeft}, {"right", previousRight}, {"title", title->accessibleName()}});
     } else {
         add("Review card click selects and seeks to the annotated frame", false);
         add("Review panel adds and edits exactly once", false);

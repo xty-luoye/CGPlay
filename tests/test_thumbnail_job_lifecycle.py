@@ -215,13 +215,17 @@ class ThumbnailJobLifecycleRuntime(unittest.TestCase):
         self.assertTrue(all(case['passed'] for case in report['cases']))
 
     def test_all_three_real_callers_dispose_before_early_returns(self):
-        media=(ROOT/'src/ui/app/ApplicationMedia.cpp').read_text(encoding='utf-8')
-        marker='[this, job, path, sequenceFpsOverride, generation, mediaInfo](const JobOutcome& outcome) {'
-        self.assertTrue(media.split(marker,1)[1].lstrip().startswith('job->deleteLater();'))
-        playback=(ROOT/'src/core/playback/PlaybackController.cpp').read_text(encoding='utf-8')
-        marker='[this, job, path, sourcePath, sequenceFpsOverride, generation](const JobOutcome& outcome) {'
-        parts=playback.split(marker)
-        self.assertEqual(len(parts),3)
-        self.assertTrue(all(part.lstrip().startswith('job->deleteLater();') for part in parts[1:]))
+        # Capture lists can grow or span lines. Verify the first statement of
+        # the media probe and both conversions, including their early exits.
+        for path, prefix, count in (
+            ('src/ui/app/ApplicationMedia.cpp', 'const auto finish = ', 1),
+            ('src/core/playback/PlaybackController.cpp', '', 2),
+        ):
+            with self.subTest(path=path):
+                source = (ROOT / path).read_text(encoding='utf-8')
+                callbacks = re.findall(
+                    re.escape(prefix) + r'\[this, job, path,[^\]]*\]\(const JobOutcome& outcome\)\s*\{\s*([^;]+;)',
+                    source)
+                self.assertEqual(callbacks, ['job->deleteLater();'] * count)
 
 if __name__=='__main__': unittest.main()

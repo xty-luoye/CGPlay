@@ -8,9 +8,11 @@ import subprocess
 import sys
 import unittest
 
+from tests.native_probe_runtime import deploy_runtime
+
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE_ROOT = ROOT
-ART = ROOT / "tests/artifacts/migration_1_0_8_20261025/performance_validation/monitor"
+ART = Path(os.environ.get("CGPLAY_MONITOR_TEST_ARTIFACT", ROOT / "tests/artifacts/migration_1_0_8_20261025/performance_validation/monitor"))
 QT = Path(os.environ.get("CGPLAY_TEST_QT_ROOT", "E:/rjkf/CGPlay-deps/QtClean/6.5.3/msvc2019_64"))
 BASELINE = False
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -134,6 +136,7 @@ class PerformanceMonitorRuntimeTests(unittest.TestCase):
             if result.returncode:
                 raise AssertionError(f"{name}: {result.stdout[-5000:]}\n{result.stderr[-2000:]}")
         cls.runner = build / "Release/perf_monitor_runner.exe"
+        deploy_runtime(cls.runner, QT, (ROOT / "build_win_full/bin/Release",))
 
     def scenario(self, name, delay):
         env = dict(os.environ, CGPLAY_TEST_PERF_DELAY_MS=str(delay))

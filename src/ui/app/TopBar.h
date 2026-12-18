@@ -3,6 +3,7 @@
 #include <QLabel>
 #include <QPoint>
 #include <QPushButton>
+#include <QToolButton>
 #include <QWidget>
 #include <memory>
 
@@ -30,8 +31,14 @@ public:
     QLabel* resolutionLabel() const;
     QPushButton* settingsButton() const;
     QPushButton* menuButton() const;
+    QToolButton* focusButton() const;
+    QToolButton* leftButton() const;
+    QToolButton* rightButton() const;
+    void setDocumentPaths(const QString& mediaPath, const QString& sessionPath);
+    void applyReviewStyle();
 
 protected:
+    bool event(QEvent* event) override;
     void paintEvent(QPaintEvent* event) override;
     void resizeEvent(QResizeEvent* event) override;
     void mousePressEvent(QMouseEvent* event) override;

@@ -54,8 +54,8 @@ class CommandDispatcherContractTests(unittest.TestCase):
             "view.fitToWindow", "view.zoom1to1", "view.fullscreen",
             "translation.toggle", "translation.mode", "annotation.create",
             "annotation.delete", "annotation.undo", "annotation.redo",
-            "compare.toggleB", "compare.autoClearB", "codex.captureFrame",
-            "codex.browserSnapshot", "export.render", "workspace.save",
+            "compare.toggleB", "compare.autoClearB", "view.captureFrame",
+            "export.render", "workspace.save",
             "workspace.reset",
         }
         self.assertEqual(len(ids), len(set(ids)))

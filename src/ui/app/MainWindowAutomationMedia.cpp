@@ -89,7 +89,7 @@ QJsonArray MainWindow::_runSequenceTimeSmokeChecks(const QString& mediaPath)
         std::abs(player->getTimeRange().start_time().value_rescaled_to(fps) - first) < 0.0001,
         {{"sourceFirst", first}, {"total", playback->totalFrames()}, {"fps", playback->fps()}});
     auto* timeDisplay = _p->playbackBar->findChild<QToolButton*>(QStringLiteral("PlaybackBarTimeDisplay"));
-    auto* progressDisplay = _p->timeline->findChild<QToolButton*>(QStringLiteral("TimelineProgressDisplay"));
+    auto* progressDisplay = _p->playbackBar->findChild<QToolButton*>(QStringLiteral("TimelineProgressDisplay"));
     const auto checkFrame = [&](const QString& name, int expected) {
         settle();
         const int nominalFps = qRound(fps);

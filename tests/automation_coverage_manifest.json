@@ -12,7 +12,7 @@
   },
   "commands": {
     "playback.toggle": {
-      "test": "player-smoke:Space; playback-interaction:First-open Space works on transport; Held navigation repeats and Space does not",
+      "test": "player-smoke:Space; playback-interaction:First-open Space works on transport; Held navigation repeats and Space does not; Play and pause glyphs follow Space and button clicks; Last frame retains a readable play action",
       "shortcutTest": "player-smoke:Space; playback-interaction:Space on first open, transport, text input, popup and other window isolation"
     },
     "playback.previousFrame": {
@@ -236,7 +236,7 @@
     "media.openPixels": "player-smoke:open media (CGPLAY_SMOKE_REQUIRE_NONBLACK=1)",
     "media.probeCache": "test_media_probe_cache.py",
     "media.pngMovHint": "test_playback_png_hint.py",
-    "media.bitrateInfo": "player-smoke:open media bitrate label;test_media_bitrate_contract.py",
+    "media.bitrateInfo": "player-smoke:open media bitrate label; playback-interaction:Status bar shows bitrate between codec and OCIO; Image sequence clears the previous bitrate; Bitrate follows playlist switch close and restore; test_media_bitrate_contract.py",
     "ai.startupOnDemand": "test_ai_startup_default.py",
     "ai.protocolsAndManualModels": "ai_protocol_contracts (offline Qt HTTP/UI)",
     "updates.preference": "player-smoke:Settings automatic update preference and cancellation",
@@ -253,6 +253,35 @@
     "physical-audio-output-device",
     "system-audio-driver-routing"
   ],
+  "reviewWorkspace": {
+    "runner": "playback-interaction",
+    "controls": [
+      "Standalone title identifies the opened file",
+      "Status bar shows bitrate between codec and OCIO",
+      "Image sequence clears the previous bitrate",
+      "Bitrate follows playlist switch close and restore",
+      "Project title follows the active playlist shot",
+      "Save As changes title details without adding a project prefix",
+      "Missing input keeps the previous title",
+      "Save As close new and restore keep title identity",
+      "Review panel adds and edits exactly once",
+      "Review marker selects the card and seeks with a one-based counter",
+      "Review badge click selects without drawing and visibility is reversible",
+      "Review replies preserve the parent and support undo redo",
+      "Review status and metadata follow the selected annotation",
+      "Review stacked markers cycle by identity and reply filtering preserves numbers",
+      "Review panel close restore focus Escape and slash search",
+      "Review exposure edit cancel inline volume and endpoints",
+      "Review seek releases the previous frame's delete target",
+      "Review toolbar controls stay reachable across splitter widths",
+      "Review restores the initial sidebars and current title"
+    ],
+    "shortcuts": {
+      "/": "Review panel close restore focus Escape and slash search",
+      "Escape": "Review panel close restore focus Escape and slash search",
+      "Enter": "Review replies preserve the parent and support undo redo"
+    }
+  },
   "stateRegression": {
     "runner": "tests/run_state_regression.py",
     "groups": [

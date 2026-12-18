@@ -48,6 +48,22 @@ class MediaBitrateContracts(unittest.TestCase):
         self.assertIn('Settings bitrate unit display and persistence', self.read("src/ui/app/MainWindowAutomationSettings.cpp"))
         self.assertIn("bitrateLabelPresent", automation)
 
+    def test_review_status_row_exposes_the_existing_bitrate_label(self) -> None:
+        source = self.read("src/ui/app/Application.cpp")
+        status = source.split("void MainWindow::_setupStatusBar()", 1)[1].split("\n}", 1)[0]
+        self.assertIn('setObjectName(QStringLiteral("ReviewBitrate"))', status)
+        self.assertLess(status.index("sb->addWidget(_p->lblCodec)"), status.index("sb->addWidget(_p->lblBitrate)"))
+        self.assertLess(status.index("sb->addWidget(_p->lblBitrate)"), status.index("sb->addWidget(_p->lblOcio)"))
+        self.assertIn("widgets.bitrate = _p->lblBitrate", status)
+        self.assertNotIn("MediaProbe::probe(", status)
+        interaction = self.read("src/ui/app/MainWindowAutomationPlayback.cpp")
+        manifest = self.read("tests/automation_coverage_manifest.json")
+        for check in ("Status bar shows bitrate between codec and OCIO",
+                      "Image sequence clears the previous bitrate",
+                      "Bitrate follows playlist switch close and restore"):
+            self.assertIn(check, interaction)
+            self.assertIn(check, manifest)
+
     def test_background_coverage_registers_media_bitrate_feature(self) -> None:
         manifest = self.read("tests/automation_coverage_manifest.json")
         self.assertIn('"media.bitrateInfo"', manifest)

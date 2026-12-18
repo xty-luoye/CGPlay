@@ -2,13 +2,14 @@
 from pathlib import Path
 import json
 import os
+import shutil
 import subprocess
 import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
 ART = Path(os.environ.get("CGPLAY_TEST_ARTIFACT_DIR", str(ROOT / "tests/artifacts/fullscreen_ai_20261008/update_ui")))
-QT = Path(os.environ.get("CGPLAY_TEST_QT_ROOT", "C:/QtClean/6.5.3/msvc2019_64"))
+QT = Path(os.environ.get("CGPLAY_TEST_QT_ROOT", "E:/rjkf/CGPlay-deps/engine_migration_1_0_8/qt-6.11.3-msvc2022_64"))
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 FIXTURE = r'''
@@ -153,8 +154,11 @@ class UpdateUILifecycleTests(unittest.TestCase):
         check = "void MainWindow::_checkForUpdates" + application.split("void MainWindow::_checkForUpdates", 1)[1].split(
             "void MainWindow::_presentUpdateResult", 1)[0]
         window_input = (ROOT / "src/ui/app/ApplicationInput.cpp").read_text(encoding="utf-8")
-        close = window_input.split("void MainWindow::closeEvent(QCloseEvent* event)\n{", 1)[1].split(
-            "    _p->subtitleSession.cancelTasks();", 1)[0]
+        # Exercise the accepted-close update cancellation block only. The
+        # recording, session and subtitle vetoes run before this point.
+        close_event = window_input.split("void MainWindow::closeEvent(QCloseEvent* event)", 1)[1]
+        start = close_event.index("    _p->updateClosing = true;")
+        close = close_event[start:close_event.index("    _p->subtitleSession.cancelTasks();", start)]
         runner = FIXTURE.replace("// PRODUCTION_CHECK_UPDATES", check).replace("// PRODUCTION_CLOSE_UPDATES", close)
         (source / "runner.cpp").write_text(runner, encoding="utf-8")
         (source / "CMakeLists.txt").write_text(
@@ -173,11 +177,15 @@ class UpdateUILifecycleTests(unittest.TestCase):
             if result.returncode:
                 raise AssertionError(result.stdout[-5000:] + result.stderr[-1500:])
         cls.runner = build / "Release/update_ui_runner.exe"
+        # The build directory may contain stale Qt DLLs from a previous SDK.
+        for name in ("Qt6Core", "Qt6Widgets", "Qt6Gui", "Qt6Concurrent"):
+            shutil.copy2(QT / "bin" / f"{name}.dll", cls.runner.parent)
 
     def scenario(self, name):
         env = os.environ.copy()
         env["PATH"] = str(QT / "bin") + os.pathsep + env.get("PATH", "")
         env["QT_QPA_PLATFORM"] = "offscreen"
+        env["QT_PLUGIN_PATH"] = str(QT / "plugins")
         result = subprocess.run([str(self.runner), name], cwd=ART, env=env, capture_output=True,
                                 text=True, encoding="utf-8", errors="replace", creationflags=NO_WINDOW, timeout=15)
         (ART / f"{name}.log").write_text(result.stdout + result.stderr, encoding="utf-8")

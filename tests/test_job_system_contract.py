@@ -4,9 +4,13 @@ import subprocess
 import textwrap
 import unittest
 
+from tests.native_probe_runtime import deploy_runtime
+
 
 ROOT = Path(__file__).resolve().parents[1]
-ARTIFACT = ROOT / "tests" / "artifacts" / "architecture_10_20260726" / "codex_wait_migration" / "job_runtime"
+ARTIFACT = Path(os.environ.get("CGPLAY_JOB_TEST_ARTIFACT", ROOT / "tests/artifacts/job_runtime"))
+QT = Path(os.environ.get("CGPLAY_TEST_QT_ROOT", "E:/rjkf/CGPlay-deps/QtClean/6.5.3/msvc2019_64"))
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
 class JobSystemContractTests(unittest.TestCase):
@@ -133,8 +137,9 @@ class JobSystemRuntimeContracts(unittest.TestCase):
         configure = subprocess.run(
             ["cmake", "-S", str(source_dir), "-B", str(build_dir),
              "-G", "Visual Studio 17 2022", "-A", "x64",
-             "-DCMAKE_PREFIX_PATH=C:/QtClean/6.5.3/msvc2019_64"],
+             f"-DCMAKE_PREFIX_PATH={QT.as_posix()}"],
             cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace",
+            creationflags=NO_WINDOW, timeout=180,
         )
         (ARTIFACT / "configure.log").write_text(configure.stdout + configure.stderr, encoding="utf-8")
         if configure.returncode != 0:
@@ -142,18 +147,21 @@ class JobSystemRuntimeContracts(unittest.TestCase):
         build = subprocess.run(
             ["cmake", "--build", str(build_dir), "--config", "Release"],
             cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace",
+            creationflags=NO_WINDOW, timeout=180,
         )
         (ARTIFACT / "build.log").write_text(build.stdout + build.stderr, encoding="utf-8")
         if build.returncode != 0:
             raise AssertionError(f"JobSystem contract build failed: {build.stderr[-2000:]}")
         cls.runner = build_dir / "Release" / "job_system_contract_runner.exe"
+        deploy_runtime(cls.runner, QT, (ROOT / "build_win_full/bin/Release",))
 
     def test_process_outcomes_and_timeout_budget(self):
         environment = os.environ.copy()
-        environment["PATH"] = "C:/QtClean/6.5.3/msvc2019_64/bin;" + environment.get("PATH", "")
+        environment["PATH"] = str(QT / "bin") + os.pathsep + environment.get("PATH", "")
         result = subprocess.run(
             [str(self.runner)], cwd=ARTIFACT, capture_output=True, text=True,
             encoding="utf-8", errors="replace", env=environment, timeout=15,
+            creationflags=NO_WINDOW,
         )
         (ARTIFACT / "runner.log").write_text(result.stdout + result.stderr, encoding="utf-8")
         self.assertEqual(0, result.returncode, result.stdout + result.stderr)

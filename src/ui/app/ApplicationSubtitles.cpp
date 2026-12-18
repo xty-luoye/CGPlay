@@ -552,7 +552,13 @@ void MainWindow::_updateGeneratedSubtitleForFrame(int frame)
         return;
     }
 
+    // Most video frames have no subtitle overlay. Avoid repeated label
+    // updates and layout invalidation while the track is already hidden.
     const auto clearGeneratedSubtitleOverlay = [this] {
+        const auto& state = _p->subtitleSession.state();
+        if (state.generatedSubtitleLastText.isEmpty() && state.generatedSubtitleLastCueStartSeconds < 0. &&
+            state.generatedSubtitleLastCueEndSeconds < 0. && state.generatedSubtitleLastShownAtSeconds < 0. &&
+            _p->generatedSubtitleLabel->isHidden() && _p->generatedSubtitleLabel->text().isEmpty()) return;
         _p->subtitleSession.state().generatedSubtitleLastText.clear();
         _p->subtitleSession.state().generatedSubtitleLastCueStartSeconds = -1.0;
         _p->subtitleSession.state().generatedSubtitleLastCueEndSeconds = -1.0;

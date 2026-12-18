@@ -7,6 +7,7 @@
 #include "viewer/api/IViewerCoordinateMapper.h"
 
 #include <QWidget>
+#include <QHash>
 #include <QVector>
 
 namespace cgplay {
@@ -117,6 +118,8 @@ private:
 
     // Hit test
     QString _hitTest(const QPointF& imgPos) const;
+    QRectF _badge(const AnnotationItem& annotation) const;
+    QHash<QString,int> _ordinals;
 
     // 视频画面在 widget 中的矩形 + 坐标限制
     QRectF _videoRect() const;

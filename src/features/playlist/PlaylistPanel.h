@@ -21,6 +21,7 @@ public:
     ~PlaylistPanel() override;
 
     PlaylistModel* model() const;
+    void applyReviewStyle();
     int            currentShotIndex() const;
 
 Q_SIGNALS:

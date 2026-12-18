@@ -1,5 +1,8 @@
 // CGPlay TimelineWidget - Filmstrip Timeline with Marker + Thumbnail + Frame tracks
 #include "TimelineWidget.h"
+#include "../../common/theme/ReviewStyle.h"
+#include <QPointer>
+#include <QToolTip>
 #include "annotation/ReviewExport.h"
 #include "media/ThumbnailService.h"
 #include "playback/api/IPlaybackService.h"
@@ -31,32 +34,10 @@
 
 namespace cgplay {
 
-static const QColor kBg(QColor(20, 26, 33, 206));
-static const QColor kTrackBg(QColor(13, 18, 24, 180));
-static const QColor kBorder(QColor(255, 255, 255, 22));
-static const QColor kPlayhead(QColor(0xFF, 0x8A, 0x3D));
 static const QColor kInPoint(QColor(0x2E, 0xCC, 0x71));
 static const QColor kOutPoint(QColor(0xE7, 0x4C, 0x3C));
-static const QColor kTextDim(QColor(0xC8, 0xD2, 0xDF));
-static const QColor kTrackEdge(QColor(255, 255, 255, 30));
-static constexpr int kMarkerH = 25;
-static constexpr int kThumbH = 42;
-static constexpr int kFrameH = 12;
-static constexpr int kTotalH = kMarkerH + kThumbH + kFrameH + 7;
+static constexpr int kTotalH = 132;
 static constexpr int kThumbnailStartDelayMs = 500;
-
-static QColor themeColor(const char* propertyName, const QColor& fallback)
-{
-    if (!qApp) return fallback;
-    const QColor value(qApp->property(propertyName).toString());
-    return value.isValid() ? value : fallback;
-}
-
-static QColor themeAlpha(QColor color, int alpha)
-{
-    color.setAlpha(qBound(0, alpha, 255));
-    return color;
-}
 
 struct TimelineThumb {
     int frame = 0;
@@ -96,8 +77,11 @@ public:
     int outPoint = -1;
     double fps = 24.0;
     bool displaySeconds = false;
-    struct Marker { int frame; QColor color; QString label; };
-    QVector<Marker> markers;
+    QVector<review::Mark> markers;
+    QString activeId;
+    std::function<void(const review::Mark&)> onMarker;
+    struct Flag { int first, last; QRect box; };
+    mutable QVector<Flag> flags;
     QVector<TimelineThumb> thumbnails;
     QString thumbStatus;
     bool thumbnailsLoading = false;
@@ -106,26 +90,32 @@ public:
     explicit TimelineBar(QWidget* p = nullptr)
         : QWidget(p)
     {
-        setFixedHeight(kTotalH);
+        setObjectName(QStringLiteral("ReviewFilmstrip"));
+        setMinimumHeight(52);
+        setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
         setMouseTracking(true);
         setCursor(Qt::PointingHandCursor);
     }
 
     int frameToX(int f) const
     {
-        return totalFrames > 1 ? qRound(double(std::clamp(f, 0, totalFrames - 1)) /
-            (totalFrames - 1) * std::max(0, width() - 1)) : 0;
+        if (totalFrames <= 1 || width() < 2) return 0;
+        // Each sample starts at frame / fps. The rightmost pixel also
+        // represents the last sample so both endpoints remain reachable.
+        if (f >= totalFrames - 1) return width() - 1;
+        return qRound(double(qMax(0,f)) * (width()-1) / totalFrames);
     }
     int xToFrame(int x) const
     {
-        return totalFrames > 1 ? qRound(double(std::clamp(x, 0, std::max(0, width() - 1))) /
-            std::max(1, width() - 1) * (totalFrames - 1)) : 0;
+        if (totalFrames < 2 || width() < 2) return 0;
+        const double normalized = double(std::clamp(x,0,width()-1)) / (width()-1);
+        return qBound(0,qRound(normalized*totalFrames),totalFrames-1);
     }
     QRect tickLabelRect(int x, const QString& text, const QFontMetrics& metrics) const
     {
         const int labelWidth = std::min(std::max(1, width() - 4), metrics.horizontalAdvance(text) + 8);
         const int left = std::clamp(x - labelWidth / 2, 2, std::max(2, width() - labelWidth - 2));
-        return QRect(left, 2, labelWidth, 13);
+        return QRect(left, 3, labelWidth, 18);
     }
     void invalidateStaticLayer()
     {
@@ -161,12 +151,28 @@ public:
     }
     void clearTransientLabels()
     {
-        if (markers.isEmpty()) {
-            return;
+        _pressedFlag = false;
+        if (!toolTip().isEmpty()) setToolTip({});
+    }
+    const Flag* flagAt(const QPoint& point) const
+    {
+        _ensureStaticLayer();
+        for (const auto& flag : flags)
+            if (flag.box.adjusted(-1,-2,1,5).contains(point)) return &flag;
+        return nullptr;
+    }
+    int selectedIn(const Flag& flag) const
+    {
+        const auto first=markers.cbegin()+flag.first;
+        const auto end=markers.cbegin()+flag.last+1;
+        auto it=std::lower_bound(first,end,currentFrame,[](const review::Mark& mark,int f){return mark.frame<f;});
+        if(it==end || it->frame!=currentFrame)return -1;
+        const int at=int(it-markers.cbegin());
+        if (!activeId.isEmpty()) {
+            for (;it!=end && it->frame==currentFrame;++it)
+                if(it->id==activeId)return int(it-markers.cbegin());
         }
-        markers.clear();
-        invalidateStaticLayer();
-        update();
+        return at;
     }
 
 protected:
@@ -187,6 +193,16 @@ protected:
     void mousePressEvent(QMouseEvent* e) override
     {
         if (e->button() == Qt::LeftButton) {
+            if (const auto* flag = flagAt(e->pos())) {
+                const int at=selectedIn(*flag);
+                const int next = at>=flag->first && at<flag->last ? at+1 : flag->first;
+                _pressedFlag=true;
+                const auto mark=markers.at(next);
+                if(onMarker) onMarker(mark);
+                e->accept();
+                return;
+            }
+            _pressedFlag=false;
             _lastSeekFrame = xToFrame(e->pos().x());
             _seekThrottle.restart();
             if (onSeek) onSeek(_lastSeekFrame);
@@ -196,6 +212,17 @@ protected:
 
     void mouseMoveEvent(QMouseEvent* e) override
     {
+        if (_pressedFlag) { e->accept(); return; }
+        if (!(e->buttons() & Qt::LeftButton)) {
+            const auto* flag = flagAt(e->pos());
+            QString tip;
+            if (flag) {
+                const auto& m = markers[flag->first];
+                tip = QStringLiteral("批注 %1  ·  %2").arg(review::number(flag->first+1),formatFrameTimecode(m.frame,fps));
+                if(flag->last>flag->first)tip+=QStringLiteral("  ·  共 %1 条，单击依次查看").arg(flag->last-flag->first+1);
+            }
+            if (toolTip()!=tip) setToolTip(tip);
+        }
         if (e->buttons() & Qt::LeftButton) {
             const int frame = xToFrame(e->pos().x());
             if (frame != _lastSeekFrame && (!_seekThrottle.isValid() || _seekThrottle.elapsed() >= 12)) {
@@ -210,9 +237,10 @@ protected:
     void mouseReleaseEvent(QMouseEvent* e) override
     {
         if (e->button() == Qt::LeftButton) {
+            if (_pressedFlag) { _pressedFlag=false; e->accept(); return; }
             const int frame = xToFrame(e->pos().x());
+            if (onSeek && _lastSeekFrame != frame) onSeek(frame);
             _lastSeekFrame = frame;
-            if (onSeek) onSeek(frame);
             e->accept();
             return;
         }
@@ -221,7 +249,7 @@ protected:
 
     void leaveEvent(QEvent* e) override
     {
-        clearTransientLabels();
+        setToolTip({});
         QWidget::leaveEvent(e);
     }
 
@@ -239,244 +267,155 @@ private:
         }
         const int clampedOld = std::clamp(oldFrame, 0, totalFrames - 1);
         const int clampedNew = std::clamp(newFrame, 0, totalFrames - 1);
-        const int left = std::max(0, std::min(frameToX(clampedOld), frameToX(clampedNew)) - 10);
-        const int right = std::min(width() - 1, std::max(frameToX(clampedOld), frameToX(clampedNew)) + 10);
+        const int left = std::max(0, std::min(frameToX(clampedOld), frameToX(clampedNew)) - 56);
+        const int right = std::min(width() - 1, std::max(frameToX(clampedOld), frameToX(clampedNew)) + 56);
         return QRect(left, 0, std::max(1, right - left + 1), height());
     }
 
     void _ensureStaticLayer() const
     {
-        const QString themeSignature = themeColor("cgplay.timelineColor", kTrackBg).name(QColor::HexArgb)
-            + QLatin1Char('|') + themeColor("cgplay.panelColor", kBg).name(QColor::HexArgb)
-            + QLatin1Char('|') + themeColor("cgplay.textColor", kTextDim).name(QColor::HexArgb)
-            + QLatin1Char('|') + themeColor("cgplay.borderColor", kBorder).name(QColor::HexArgb)
-            + QLatin1Char('|') + themeColor("cgplay.accentColor", kPlayhead).name(QColor::HexArgb)
-            + QLatin1Char('|') + QString::number(
-                qApp ? qBound(0, qApp->property("cgplay.timelineOpacity").toInt(), 100) : 96);
-        if (_themeSignature != themeSignature) {
-            _themeSignature = themeSignature;
-            _staticLayerDirty = true;
-        }
-        if (!_staticLayerDirty && _staticLayerCache.size() == size()) {
-            return;
-        }
-        if (width() <= 0 || height() <= 0) {
-            _staticLayerCache = QPixmap();
-            _staticLayerDirty = false;
-            return;
-        }
-
-        QPixmap buffer(size());
-        buffer.fill(Qt::transparent);
-        QPainter painter(&buffer);
-        painter.setRenderHint(QPainter::Antialiasing);
-        _paintStaticLayer(painter);
-        _staticLayerCache = buffer;
-        _staticLayerDirty = false;
+        const qreal dpr=devicePixelRatioF();
+        const auto physical=size()*dpr;
+        if (!_staticLayerDirty && _staticLayerCache.size()==physical &&
+            qFuzzyCompare(_staticLayerCache.devicePixelRatioF(),dpr)) return;
+        flags.clear();
+        if (size().isEmpty()) { _staticLayerCache=QPixmap(); return; }
+        QPixmap cache(physical);
+        cache.setDevicePixelRatio(dpr);
+        cache.fill(Qt::transparent);
+        QPainter p(&cache);
+        p.setRenderHint(QPainter::Antialiasing);
+        _paintStaticLayer(p);
+        p.end();
+        _staticLayerCache=cache;
+        _staticLayerDirty=false;
     }
 
+    void changeEvent(QEvent* event) override
+    {
+        if (event->type()==QEvent::PaletteChange || event->type()==QEvent::StyleChange ||
+            event->type()==QEvent::FontChange) invalidateStaticLayer();
+        QWidget::changeEvent(event);
+    }
+    int filmTop() const { return height()<86 ? 40 : 48; }
+    void paintFlag(QPainter& p, const Flag& f, int at) const
+    {
+        const bool current=at>=0;
+        const int index=current?at:f.first;
+        const QColor bg=current?review::accent():(markers[index].resolved?QColor("#87c9b9"):QColor("#e6b184"));
+        const int x=frameToX(markers[index].frame);
+        const int y=f.box.bottom()+1;
+        p.setPen(Qt::NoPen);p.setBrush(bg);
+        p.drawRoundedRect(QRectF(f.box),4,4);
+        const qreal tip=qBound<qreal>(f.box.left()+4,x,f.box.right()-4);
+        p.drawPolygon(QPolygonF{{tip-4,qreal(y-1)},{tip+4,qreal(y-1)},{qreal(x),qreal(filmTop())}});
+        p.setPen(bg.lightness()>125?QColor("#211b16"):QColor(Qt::white));
+        p.setFont(review::font(12,QFont::DemiBold,true));
+        p.drawText(f.box,Qt::AlignCenter,review::number(index+1)+(f.first==f.last ? QString() : QStringLiteral("+")));
+    }
     void _paintStaticLayer(QPainter& p) const
     {
-        const int w = width();
-        QColor panel = themeColor("cgplay.panelColor", kBg);
-        QColor timeline = themeColor("cgplay.timelineColor", kTrackBg);
-        const int timelineOpacity = qApp ? qBound(0, qApp->property("cgplay.timelineOpacity").toInt(), 100) : 96;
-        panel.setAlpha(qRound(timelineOpacity * 255.0 / 100.0));
-        timeline.setAlpha(qRound(timelineOpacity * 255.0 / 100.0));
-        const QColor text = themeColor("cgplay.textColor", kTextDim);
-        const QColor border = themeColor("cgplay.borderColor", kBorder);
-        const QColor accent = themeColor("cgplay.accentColor", kPlayhead);
-        auto fx = [this](int f) { return frameToX(f); };
-        QLinearGradient bg(0, 0, 0, height());
-        bg.setColorAt(0.0, panel.lighter(106));
-        bg.setColorAt(0.42, timeline);
-        bg.setColorAt(1.0, timeline.darker(108));
-        p.fillRect(rect(), bg);
-
-        const int y1 = 0;
-        QLinearGradient markerBg(0, y1, 0, y1 + kMarkerH);
-        markerBg.setColorAt(0.0, panel);
-        markerBg.setColorAt(1.0, timeline);
-        p.fillRect(QRect(0, y1, w, kMarkerH), markerBg);
-        p.fillRect(QRect(0, y1, w, 1), themeAlpha(text, 18));
-        p.setPen(QPen(themeAlpha(border, 150), 1));
-        p.drawLine(0, y1 + kMarkerH - 1, w, y1 + kMarkerH - 1);
-
-        const double fpsValue = fps > 0.0 ? fps : 24.0;
-        p.setPen(QPen(themeAlpha(border, 130), 1));
-        QFont tickFont("Segoe UI");
-        tickFont.setPixelSize(10);
-        tickFont.setWeight(QFont::DemiBold);
-        p.setFont(tickFont);
-        const QFontMetrics metrics(tickFont);
-        const auto tickText = [this, fpsValue](int frame) {
-            return displaySeconds ? QStringLiteral("%1 秒").arg(formatFrameSeconds(frame, fpsValue))
-                                  : formatFrameTimecode(frame, fpsValue);
-        };
-        const int labelWidth = metrics.horizontalAdvance(tickText(std::max(0, totalFrames - 1))) + 24;
-        const int majorTickCount = std::min(std::max(0, totalFrames - 1),
-            std::max(1, std::min(9, w / std::max(1, labelWidth))));
-        const QRect finalLabelRect = tickLabelRect(fx(totalFrames - 1), tickText(totalFrames - 1), metrics);
-        int previousLabelRight = -8;
-        for (int tick = 0; tick <= majorTickCount; ++tick) {
-            const int f = majorTickCount > 0 ? qRound(double(totalFrames - 1) * tick / majorTickCount) : 0;
-            const int x = fx(f);
-            p.drawLine(x, y1 + kMarkerH - 12, x, y1 + kMarkerH - 1);
-            const int nextFrame = majorTickCount > 0
-                ? qRound(double(totalFrames - 1) * (tick + 1) / majorTickCount) : totalFrames;
-            const int minorStep = std::max(1, (nextFrame - f) / 8);
-            p.setPen(QPen(themeAlpha(border, 100), 1));
-            for (int mf = f + minorStep; mf < std::min(totalFrames, nextFrame); mf += minorStep) {
-                const int mx = fx(mf);
-                p.drawLine(mx, y1 + kMarkerH - 6, mx, y1 + kMarkerH - 1);
-            }
-            p.setPen(text);
-            const QString text = tickText(f);
-            const QRect labelRect = tickLabelRect(x, text, metrics);
-            const bool endpoint = tick == 0 || tick == majorTickCount;
-            if (endpoint || (labelRect.left() > previousLabelRight + 8 &&
-                labelRect.right() < finalLabelRect.left() - 8)) {
-                p.drawText(labelRect, Qt::AlignHCenter | Qt::AlignTop, text);
-                previousLabelRight = labelRect.right();
-            }
-            p.setPen(QPen(themeAlpha(border, 120), 1));
+        const int w=width(),top=filmTop(),bottom=height()-qMin(13,height()/9);
+        if(review::studio()) p.fillRect(rect(),review::track());
+        p.setFont(review::font(13,QFont::Medium));
+        const QFontMetrics fm(p.font());
+        const double rate=std::isfinite(fps) && fps>0.?fps:24.;
+        const double seconds=double(qMax(1,totalFrames))/rate;
+        const double required=seconds*qMax(60,fm.horizontalAdvance(formatFrameTimecode(totalFrames-1,rate))+10)/qMax(1,w);
+        double step=1.;
+        for (const double choice : {1.,2.,5.,10.,15.,30.,60.,120.,300.,600.,900.,1800.,3600.}) {
+            step=choice;
+            if(step>=required)break;
         }
-
-        for (const auto& m : markers) {
-            const int mx = fx(m.frame);
-            p.setPen(Qt::NoPen);
-            p.setBrush(QColor(m.color.red(), m.color.green(), m.color.blue(), 52));
-            p.drawEllipse(QPoint(mx, y1 + 7), 7, 7);
-            p.setBrush(m.color);
-            p.drawEllipse(QPoint(mx, y1 + 6), 4, 4);
-            p.drawRoundedRect(QRect(mx - 1, y1 + 8, 2, kMarkerH - 14), 1, 1);
-        }
-        if (inPoint >= 0) {
-            const int ax = fx(inPoint);
-            p.fillRect(QRect(ax - 1, y1, 2, kMarkerH), kInPoint);
-        }
-        if (outPoint >= 0) {
-            const int bx = fx(outPoint);
-            p.fillRect(QRect(bx - 1, y1, 2, kMarkerH), kOutPoint);
-        }
-
-        const int y2 = kMarkerH + 1;
-        QLinearGradient thumbBg(0, y2, 0, y2 + kThumbH);
-        thumbBg.setColorAt(0.0, timeline.lighter(106));
-        thumbBg.setColorAt(0.48, timeline);
-        thumbBg.setColorAt(1.0, timeline.darker(112));
-        p.fillRect(QRect(0, y2, w, kThumbH), thumbBg);
-        p.fillRect(QRect(0, y2 + 1, w, 1), themeAlpha(border, 90));
-        p.setPen(QPen(themeAlpha(border, 135), 1));
-        p.drawLine(0, y2 + kThumbH - 1, w, y2 + kThumbH - 1);
-        if (!thumbnails.isEmpty()) {
-            const int n = thumbnails.size();
-            const int gap = 2;
-            const int slotW = std::max(38, (w - (n + 1) * gap) / std::max(1, n));
-            for (int i = 0; i < n; ++i) {
-                const auto& th = thumbnails[i];
-                const int x = gap + i * (slotW + gap);
-                const QRect tr(x, y2 + 4, std::min(slotW, 70), kThumbH - 7);
-                QPainterPath clip;
-                clip.addRoundedRect(tr, 3, 3);
-                p.save();
-                p.setClipPath(clip);
-                p.drawImage(tr, th.image);
-                QLinearGradient thumbShade(0, tr.top(), 0, tr.bottom());
-                thumbShade.setColorAt(0.0, themeAlpha(text, 8));
-                thumbShade.setColorAt(0.60, themeAlpha(QColor(Qt::black), 0));
-                thumbShade.setColorAt(1.0, themeAlpha(QColor(Qt::black), 26));
-                p.fillRect(tr, thumbShade);
-                p.restore();
-                p.setPen(QPen(themeAlpha(border, 170), 1));
-                p.setBrush(Qt::NoBrush);
-                p.drawRoundedRect(tr, 3, 3);
+        if (required>step)step=std::ceil(required/3600.)*3600.;
+        int lastRight=-1;
+        const int numTicks=qMin(1000,int(std::ceil(seconds/step)));
+        const auto tickColor=review::mix(review::track(),review::secondary(),43);
+        for (int tick=0;tick<numTicks;++tick) {
+            const double t=tick*step;
+            const int frame=qRound(t*rate);
+            if (frame>=totalFrames)break;
+            const int x=frameToX(frame);
+            QString label;
+            if (seconds<60. || displaySeconds)
+                label=QString::number(qRound64(t)).rightJustified(2,QLatin1Char('0'))+QStringLiteral("s");
+            else label=formatFrameTimecode(frame,rate).section(QLatin1Char(':'),0,2);
+            const auto r=tickLabelRect(x,label,fm);
+            if(r.left()>lastRight) {
+                p.setPen(review::secondary());p.drawText(r,Qt::AlignCenter,label);lastRight=r.right()+5;
             }
-        } else {
-            const int gap = 3;
-            const int nt = std::max(8, std::min(18, w / 48));
-            const int slotW = std::max(34, (w - (nt + 1) * gap) / std::max(1, nt));
-            for (int i = 0; i < nt; ++i) {
-                const int x = gap + i * (slotW + gap);
-                const QRect tr(x, y2 + 5, slotW, kThumbH - 10);
-                QPainterPath clip;
-                clip.addRoundedRect(tr, 3, 3);
-                QLinearGradient slot(0, tr.top(), 0, tr.bottom());
-                const int shimmer = (i % 5) * 5;
-                slot.setColorAt(0.0, themeAlpha(timeline.lighter(106 + shimmer), 150));
-                slot.setColorAt(0.55, themeAlpha(timeline, 158));
-                slot.setColorAt(1.0, themeAlpha(timeline.darker(112), 186));
-                p.fillPath(clip, slot);
-                p.setPen(QPen(themeAlpha(border, 120), 1));
-                p.setBrush(Qt::NoBrush);
-                p.drawRoundedRect(tr, 3, 3);
-                p.setPen(Qt::NoPen);
-                p.setBrush(themeAlpha(accent, i % 3 == 0 ? 22 : 10));
-                for (int h = 0; h < 2; ++h) {
-                    const int hy = tr.y() + 6 + h * std::max(8, tr.height() - 12);
-                    p.drawRoundedRect(QRect(tr.x() + 3, hy, 3, 4), 1, 1);
-                    p.drawRoundedRect(QRect(tr.right() - 6, hy, 3, 4), 1, 1);
-                }
-            }
-            if (!thumbStatus.isEmpty()) {
-                p.setPen(themeAlpha(text, 150));
-                QFont statusFont("Microsoft YaHei");
-                statusFont.setPixelSize(10);
-                p.setFont(statusFont);
-                p.drawText(QRect(0, y2 + kThumbH - 17, w, 13), Qt::AlignCenter, thumbStatus);
+            p.setPen(QPen(tickColor,1));
+            for(int j=0;j<8;++j){
+                const double sample=(t+j*step/8.)*rate;
+                if(sample>=totalFrames)break;
+                const int tx=frameToX(qRound(sample));
+                p.drawLine(tx,top-(j==0?12:j==4?8:5),tx,top);
             }
         }
-
-        const int y3 = y2 + kThumbH + 1;
-        QLinearGradient frameBg(0, y3, 0, y3 + kFrameH);
-        frameBg.setColorAt(0.0, timeline);
-        frameBg.setColorAt(1.0, timeline.darker(118));
-        p.fillRect(QRect(0, y3, w, kFrameH), frameBg);
-        p.setPen(QPen(themeAlpha(border, 125), 1));
-        p.drawLine(0, y3, w, y3);
-        const int te = std::max(1, totalFrames / std::max(1, w / 64));
-        for (int f = 0; f < totalFrames; f += te) {
-            const int x = fx(f);
-            const int wave = 2 + ((f * 37) % std::max(2, kFrameH - 3));
-            p.setPen(QPen(themeAlpha(border, 110), 1));
-            p.drawLine(x, y3 + kFrameH - wave, x, y3 + kFrameH - 2);
-            if (x % 5 == 0) {
-                p.setPen(QPen(themeAlpha(accent, 80), 1));
-                p.drawLine(x, y3 + kFrameH - wave, x, y3 + kFrameH - 2);
+        const QRect film(0,top,w,qMax(1,bottom-top));
+        QPainterPath clip;clip.addRoundedRect(film,5,5);p.save();p.setClipPath(clip);
+        p.fillRect(film,review::inset());
+        p.setRenderHint(QPainter::SmoothPixmapTransform);
+        if(!thumbnails.isEmpty()){
+            const int count=qBound(1,qRound(w/qMax(44.,film.height()*1.54)),int(thumbnails.size()));
+            for(int i=0;i<count;++i) {
+                const int start=qRound(double(i)*w/count);
+                const int end=qRound(double(i+1)*w/count)-(i==count-1?0:2);
+                const QRectF dest(start,top,qMax(1,end-start),film.height());
+                const int which=count>1?qRound(double(i)*(thumbnails.size()-1)/(count-1)):0;
+                const auto& image=thumbnails[which].image;
+                if(image.isNull())continue;
+                const double scale=qMax(dest.width()/image.width(),dest.height()/image.height());
+                QRectF src(0,0,dest.width()/scale,dest.height()/scale);
+                src.moveCenter(QPointF(image.width()*.5,image.height()*.5));
+                p.drawImage(dest,image,src);
             }
+            p.fillRect(film,QColor(6,9,12,26));
+        }else{
+            p.setPen(review::secondary());p.setFont(review::font(13));
+            p.drawText(film,Qt::AlignCenter,p.fontMetrics().elidedText(thumbStatus,Qt::ElideMiddle,qMax(1,w-12)));
         }
+        p.restore();
+        for(const auto& pair:{std::pair<int,QColor>(inPoint,kInPoint),std::pair<int,QColor>(outPoint,kOutPoint)}){
+            if(pair.first<0||pair.first>=totalFrames)continue;
+            p.fillRect(QRect(frameToX(pair.first)-1,top-10,3,bottom-top+10),pair.second);
+        }
+        // Nearby/same-frame comments share a flag. Each click advances one
+        // member, and card selection still addresses the full annotation ID.
+        p.setFont(review::font(12,QFont::DemiBold,true));
+        const int flagWidth=qMin(w,qMax(25,p.fontMetrics().horizontalAdvance(review::number(markers.size()))+10));
+        for (int i=0;i<markers.size();++i) {
+            const int frame=markers[i].frame;
+            if (frame<0 || frame>=totalFrames) continue;
+            const int left=qBound(0,frameToX(frame)-flagWidth/2,qMax(0,w-flagWidth));
+            if (!flags.isEmpty() && left<=flags.back().box.right()+5) {
+                auto& flag=flags.last();flag.last=i;
+                flag.box.setWidth(qMin(flagWidth+8,w-flag.box.left()));
+            } else flags.push_back({i,i,QRect(left,top-23,flagWidth,18)});
+        }
+        for(const auto& f:flags)paintFlag(p,f,-1);
     }
 
     void _paintDynamicLayer(QPainter& p) const
     {
-        if (totalFrames <= 1 || currentFrame < 0) {
-            return;
+        if (currentFrame<0 || (totalFrames<=1 && markers.isEmpty())) return;
+        const int x=frameToX(currentFrame);
+        const int y=filmTop();
+        const auto c=review::accent();
+        p.fillRect(QRect(qMax(0,x-1),y-1,2,height()-y-5),c);
+        for(const auto& flag : flags) {
+            if(markers[flag.first].frame>currentFrame)break;
+            if(markers[flag.last].frame<currentFrame)continue;
+            const int at=selectedIn(flag);
+            if(at>=0) { paintFlag(p,flag,at); return; }
         }
-
-        const int px = frameToX(currentFrame);
-        const int y1 = 0;
-        const int y2 = kMarkerH + 1;
-        if (currentFrame > 0) {
-            const QColor accent = themeColor("cgplay.accentColor", kPlayhead);
-            p.fillRect(QRect(0, y2, px, kThumbH), themeAlpha(accent, 18));
-        }
-        const QColor accent = themeColor("cgplay.accentColor", kPlayhead);
-        p.setPen(QPen(themeAlpha(accent, 60), 4));
-        p.drawLine(px, 0, px, height());
-        p.setPen(QPen(accent, 2));
-        p.drawLine(px, 0, px, height());
-        p.setPen(Qt::NoPen);
-        p.setBrush(themeAlpha(accent, 60));
-        p.drawEllipse(QPoint(px, y1 + 6), 7, 7);
-        p.setBrush(accent);
-        p.drawEllipse(QPoint(px, y1 + 6), 4, 4);
-        p.setBrush(themeAlpha(accent, 60));
-        p.drawRoundedRect(QRect(px - 2, y2 + 2, 4, kThumbH - 3), 2, 2);
+        p.setPen(Qt::NoPen);p.setBrush(c);
+        p.drawPolygon(QPolygon{{x-6,y-18},{x+6,y-18},{x+6,y-6},{x,y},{x-6,y-6}});
     }
 
     mutable QPixmap _staticLayerCache;
     mutable bool _staticLayerDirty = true;
-    mutable QString _themeSignature;
+    bool _pressedFlag = false;
     QElapsedTimer _seekThrottle;
     int _lastSeekFrame = -1;
 };
@@ -484,7 +423,7 @@ private:
 struct TimelineWidget::Private {
     std::shared_ptr<IPlaybackService> playback;
     TimelineBar* bar = nullptr;
-    QToolButton* lblFrame = nullptr;
+    QPointer<QToolButton> lblFrame;
     QLabel* lblInOut = nullptr;
     int curFrame = 0;
     int total = 1;
@@ -509,7 +448,7 @@ TimelineWidget::TimelineWidget(std::shared_ptr<IPlaybackService> pb, QWidget* pa
     _p->thumbTimer.setSingleShot(true);
     _p->thumbTimer.setInterval(kThumbnailStartDelayMs);
     connect(&_p->thumbTimer, &QTimer::timeout, this, &TimelineWidget::_startThumbnailBuild);
-    setFixedHeight(kTotalH + 30);
+    setFixedHeight(kTotalH);
     setAcceptDrops(true);
     setAttribute(Qt::WA_StyledBackground, true);
     setStyleSheet(
@@ -535,20 +474,20 @@ TimelineWidget::~TimelineWidget()
 void TimelineWidget::_buildUI()
 {
     auto* vlay = new QVBoxLayout(this);
-    vlay->setContentsMargins(0, 0, 0, 0);
+    vlay->setContentsMargins(25, 0, 25, 0);
     vlay->setSpacing(0);
     _p->bar = new TimelineBar(this);
+    _p->bar->onMarker = [this](const review::Mark& mark) {
+        Q_EMIT reviewRequested(mark.id,mark.frame);
+    };
     _p->bar->onSeek = [this](int f) { if (_p->playback) _p->playback->seekToFrame(f); };
     _p->bar->totalFrames = 1;
     _p->bar->currentFrame = 0;
-    _p->bar->thumbStatus = QStringLiteral("打开媒体后显示真实缩略图");
-    _p->bar->totalFrames = 1;
-    _p->bar->currentFrame = 0;
     _p->bar->thumbStatus = QString::fromUtf8("打开媒体后显示真实缩略图");
-    vlay->addWidget(_p->bar);
+    vlay->addWidget(_p->bar,1);
 
     auto* lr = new QHBoxLayout();
-    lr->setContentsMargins(10, 2, 10, 2);
+    lr->setContentsMargins(0, 0, 0, 0);
     lr->setSpacing(10);
     _p->lblInOut = new QLabel(this);
     _p->lblInOut->setObjectName(QStringLiteral("TimelineInOutRange"));
@@ -564,16 +503,78 @@ void TimelineWidget::_buildUI()
     _p->lblFrame->setCursor(Qt::PointingHandCursor);
     _p->lblFrame->setToolButtonStyle(Qt::ToolButtonTextOnly);
     _p->lblFrame->setMinimumWidth(84);
-    _p->lblFrame->setStyleSheet(
-        QString("QToolButton{color:%1;font-size:12px;font-weight:700;padding:2px 10px;"
-                "background:rgba(16,21,27,0.90);border:1px solid rgba(255,140,50,0.40);"
-                "border-radius:6px;}").arg(kPlayhead.name()));
+    _p->lblFrame->setStyleSheet(review::flatButtons(15));
+    _p->lblFrame->setFixedHeight(29);
     lr->addWidget(_p->lblFrame);
     vlay->addLayout(lr);
     connect(_p->lblFrame, &QToolButton::clicked, this, [this] {
         setDisplaySeconds(!_p->displaySeconds);
     });
     _refreshProgressDisplay();
+}
+
+QToolButton* TimelineWidget::detachProgressButton()
+{
+    if (_p->lblFrame) layout()->removeWidget(_p->lblFrame);
+    return _p->lblFrame;
+}
+
+void TimelineWidget::setReviewMarkers(const QVector<review::Mark>& marks)
+{
+    auto* bar=_p->bar;
+    if (bar->markers == marks) return;
+    bar->markers=marks;
+    bar->invalidateStaticLayer();
+    bar->update();
+}
+
+void TimelineWidget::setActiveReview(const QString& id)
+{
+    if (_p->bar->activeId == id) return;
+    _p->bar->activeId=id;
+    _p->bar->update();
+}
+
+int TimelineWidget::reviewPosition(const QString& id) const
+{
+    for (const auto& m : std::as_const(_p->bar->markers))
+        if (m.id==id && m.frame>=0 && m.frame<_p->bar->totalFrames)
+            return _p->bar->x()+_p->bar->frameToX(m.frame);
+    return -1;
+}
+
+void TimelineWidget::stepReview(int direction)
+{
+    const auto* bar = _p->bar;
+    const auto& marks = bar->markers;
+    const int count = int(marks.size());
+    if (!_p->playback || _p->mediaPath.isEmpty() || !count || !direction) return;
+    const auto first = std::lower_bound(marks.cbegin(), marks.cend(), bar->currentFrame,
+        [](const review::Mark& m, int frame) { return m.frame < frame; });
+    const int step = direction > 0 ? 1 : -1;
+    int next = int(first - marks.cbegin());
+    if (first != marks.cend() && first->frame == bar->currentFrame) {
+        // With no explicit selection the first marker is already highlighted.
+        // Start there so "next" does not skip other notes on the same frame.
+        for (auto it = first; it != marks.cend() && it->frame == bar->currentFrame; ++it) {
+            if (it->id == bar->activeId) {
+                next = int(it - marks.cbegin());
+                break;
+            }
+        }
+        next += step;
+    } else if (step < 0) {
+        --next;
+    }
+    for (int n = 0; n < count; ++n, next += step) {
+        if (next >= count) next = 0;
+        if (next < 0) next = count - 1;
+        const auto& mark = marks.at(next);
+        if (mark.frame < 0 || mark.frame >= bar->totalFrames) continue;
+        const auto id = mark.id;
+        Q_EMIT reviewRequested(id, mark.frame);
+        return;
+    }
 }
 
 void TimelineWidget::_onFrameChanged(int frame, int total)
@@ -652,6 +653,8 @@ void TimelineWidget::setMediaPath(const QString& path)
     }
 
     _p->mediaPath = path;
+    setReviewMarkers({});
+    setActiveReview({});
     _p->thumbMediaPath = path;
     // The timeline displays relative playback frames. Only the thumbnail
     // worker needs the source directory's numbered file list.
@@ -671,7 +674,11 @@ void TimelineWidget::setMediaPath(const QString& path)
     _p->curFrame = 0;
     _p->total = 1;
     _refreshProgressDisplay();
-    if (!path.isEmpty()) _p->thumbTimer.start();
+    if (!path.isEmpty()) {
+        if (_p->playback && _p->playback->isValid() && _p->playback->currentPath()==path)
+            _onFrameChanged(_p->playback->currentFrame(),_p->playback->totalFrames());
+        _p->thumbTimer.start();
+    }
 }
 
 void TimelineWidget::setPreviewTransformSettings(const OcioManager::PreviewTransformSettings& settings)

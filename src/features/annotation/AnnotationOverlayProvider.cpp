@@ -193,7 +193,8 @@ void AnnotationOverlayProvider::bind(const QString& viewId)
     });
 
     _overlayHost->attachOverlay(overlay);
-    overlay->show();
+    const auto visible=overlay->property("cgplay.notesVisible");
+    overlay->setVisible(!visible.isValid() || visible.toBool());
     _refreshOverlayGeometry();
     _syncOverlayState();
     ++_bindSuccessCount;

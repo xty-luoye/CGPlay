@@ -25,13 +25,6 @@ void setLabelTextIfChanged(QLabel* label, const QString& text)
     }
 }
 
-void setLabelStyleSheetIfChanged(QLabel* label, const QString& style)
-{
-    if (label && label->styleSheet() != style) {
-        label->setStyleSheet(style);
-    }
-}
-
 } // namespace
 
 PerformanceService::PerformanceService(QObject* parent)
@@ -112,7 +105,7 @@ void PerformanceService::resetMediaInfo()
     setLabelTextIfChanged(_widgets.bitrate, QStringLiteral("码率: --"));
     setLabelTextIfChanged(_widgets.fps, QStringLiteral("-- FPS"));
     setLabelTextIfChanged(_widgets.dropped, QStringLiteral("Dropped:0"));
-    setLabelTextIfChanged(_widgets.cache, QStringLiteral("Cache:0.0%"));
+    setLabelTextIfChanged(_widgets.cache, QStringLiteral("缓存  0%"));
     if (_widgets.topBar) {
         if (auto* codecLabel = _widgets.topBar->codecLabel()) {
             setLabelTextIfChanged(codecLabel, QStringLiteral("--"));
@@ -217,13 +210,9 @@ void PerformanceService::_bindOcio()
             }
             const QString text = event.enabled
                 ? (event.display.trimmed().isEmpty() ? QStringLiteral("OCIO") : event.display)
-                : QStringLiteral("OCIO: Off");
-            const QString color = event.enabled ? QStringLiteral("#FF8A3D") : QStringLiteral("#9AA4B2");
+                : QStringLiteral("OCIO 关闭");
+
             setLabelTextIfChanged(_widgets.ocio, text);
-            setLabelStyleSheetIfChanged(_widgets.ocio, QStringLiteral(
-                "QLabel{color:%1;font-size:11px;padding:4px 8px;background:#111418;"
-                "border:1px solid rgba(255,255,255,0.055);border-radius:6px;}")
-                .arg(color));
         });
     }
 
@@ -264,14 +253,10 @@ void PerformanceService::_updateOcioBadge()
     const QString display = _ocioManager->currentDisplay().trimmed();
     const QString text = enabled
         ? (display.isEmpty() ? QStringLiteral("OCIO") : display)
-        : QStringLiteral("OCIO: Off");
-    const QString color = enabled ? QStringLiteral("#FF8A3D") : QStringLiteral("#9AA4B2");
+        : QStringLiteral("OCIO 关闭");
+
 
     setLabelTextIfChanged(_widgets.ocio, text);
-    setLabelStyleSheetIfChanged(_widgets.ocio, QStringLiteral(
-        "QLabel{color:%1;font-size:11px;padding:4px 8px;background:#111418;"
-        "border:1px solid rgba(255,255,255,0.055);border-radius:6px;}")
-        .arg(color));
 }
 
 void PerformanceService::_updateDroppedFrames()
@@ -287,7 +272,7 @@ void PerformanceService::_updateDroppedFrames()
 
 void PerformanceService::_updateCacheUsage(float videoPercent)
 {
-    setLabelTextIfChanged(_widgets.cache, formatPercentLabel(QStringLiteral("Cache"), videoPercent));
+    setLabelTextIfChanged(_widgets.cache, QStringLiteral("缓存  %1%").arg(qRound(qBound(0.f,videoPercent,100.f))));
 }
 
 void PerformanceService::_updateSystemSample(double cpuPercent, double gpuPercent, double memoryPercent)

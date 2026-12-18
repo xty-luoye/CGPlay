@@ -24,6 +24,8 @@ RUNNER = r'''
 #include "otio/OtioImporter.h"
 #include "features/annotation/AnnotationStorage.h"
 #include "features/annotation/AnnotationItem.h"
+#include "features/annotation/AnnotationCodec.h"
+#include "core/session/SessionFile.h"
 #include <QApplication>
 #include <QDir>
 #include <QElapsedTimer>
@@ -251,6 +253,30 @@ static bool reviewIntegrity(){
     CHECK(!AnnotationStorage::load(b,&rows,nullptr));CHECK(rows.size()==1&&rows.front().id==x.id);
     CHECK(file.open(QIODevice::WriteOnly));file.write(R"({"version":99,"annotations":[]})");file.close();
     CHECK(!AnnotationStorage::load(b,&rows,nullptr));CHECK(rows.size()==1&&rows.front().id==x.id);
+    x.addComment("reply", "artist", ReviewStatus::Resolved, "reviewer");
+    const auto encoded=AnnotationCodec::encode({x});
+    CHECK(AnnotationCodec::decode(encoded,&rows));
+    CHECK(rows.size()==1&&rows[0].comments.size()==1&&rows[0].comments[0].status==ReviewStatus::Resolved);
+    const auto review=AnnotationCodec::encode({x},AnnotationCodec::Format::Review);
+    CHECK(!AnnotationCodec::decode(review,&rows));
+    CHECK(!AnnotationCodec::decode(encoded,&rows,AnnotationCodec::Format::Review));
+    for(const auto& field:QList<QString>{"id","points","frame","type","color","comments","status"}){
+        auto bad=review.first().toObject();
+        bad[field]=QJsonValue(QJsonValue::Null);
+        CHECK(file.open(QIODevice::WriteOnly));
+        file.write(QJsonDocument(QJsonObject{{"annotations",QJsonArray{bad}}}).toJson());file.close();
+        CHECK(!AnnotationStorage::load(b,&rows,nullptr));CHECK(rows.size()==1&&rows.front().id==x.id);
+    }
+    auto invalid=x;invalid.frame=-1;CHECK(!AnnotationStorage::save({invalid},a));
+    invalid=x;invalid.points[0].setX(std::numeric_limits<double>::infinity());CHECK(!AnnotationStorage::save({invalid},a));
+    invalid=x;invalid.comments[0].status=ReviewStatus::_COUNT;CHECK(!AnnotationStorage::save({invalid},a));
+    CHECK(AnnotationStorage::load(a).first().id==x.id);
+    auto secondary=QJsonObject{{"path","frame.1001.exr"}};
+    auto root=QJsonObject{{"compare",secondary},{"annotations",encoded}};
+    CHECK(!SessionFile::write("frame.1002.exr",root).isEmpty());
+    CHECK(!QFileInfo::exists("frame.1002.exr"));
+    CHECK(SessionFile::write("draft.cgsession",root).isEmpty());
+    CHECK(QFileInfo("draft.cgsession").size()>0);
     return true;
 }
 int main(int argc,char**argv){

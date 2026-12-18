@@ -52,20 +52,11 @@ $requiredFiles = @(
     "Qt6Concurrent.dll",
     "Qt6OpenGL.dll",
     "Qt6OpenGLWidgets.dll",
-    "Qt6WebChannel.dll",
-    "Qt6WebEngineCore.dll",
-    "Qt6WebEngineWidgets.dll",
-    "QtWebEngineProcess.exe",
     "platforms\qwindows.dll",
     "plugins\CGPlayAnnotationPlugin.dll",
-    "plugins\CGPlayCodexPlugin.dll",
     "plugins\CGPlayOcioPlugin.dll",
     "plugins\CGPlayQuickLookPlugin.dll",
     "resources\component_manifest.json",
-    "resources\icudtl.dat",
-    "resources\qtwebengine_resources.pak",
-    "resources\qtwebengine_resources_100p.pak",
-    "resources\qtwebengine_resources_200p.pak",
     "docs\CGPlay_User_Guide_1.0.7.md",
     "docs\CGPlay_User_Guide_1.0.7.html",
     "tools\cgplay\export\export_engine.py"
@@ -97,6 +88,9 @@ foreach ($relativePath in $requiredFiles) {
 foreach ($relativePath in $requiredDirectories) {
     Add-Check -Checks $checks -Name $relativePath -Path (Join-Path $resolvedRoot $relativePath) -Kind Directory
 }
+
+$retiredPlugin = Join-Path $resolvedRoot "plugins\CGPlayCodexPlugin.dll"
+$checks.Add([PSCustomObject]@{ name = "Retired workbench absent"; path = $retiredPlugin; passed = -not (Test-Path -LiteralPath $retiredPlugin) })
 
 $failed = @($checks | Where-Object { -not $_.passed })
 $report = [PSCustomObject]@{

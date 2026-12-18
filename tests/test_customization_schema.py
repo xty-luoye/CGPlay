@@ -113,10 +113,13 @@ class CustomizationSchemaTests(unittest.TestCase):
     def test_review_panel_does_not_stack_translucent_surfaces(self):
         runtime = (ROOT / "src" / "ui" / "app" / "ApplicationRuntime.cpp").read_text(encoding="utf-8")
         review = (ROOT / "src" / "features" / "annotation" / "ReviewPanel.cpp").read_text(encoding="utf-8")
-        self.assertIn('QWidget#ReviewPanel{background:transparent', runtime)
-        self.assertIn('QTabWidget::pane{border:none;background:transparent', runtime)
+        self.assertIn('panel->applyReviewStyle()', runtime)
         self.assertNotIn('for (auto* frame : review->findChildren<QFrame*>())', runtime)
-        self.assertIn('glass.setColorAt(0.0, panel.lighter', review)
+        paint = review.split("void ReviewPanel::paintEvent", 1)[1].split("}", 1)[0]
+        self.assertEqual(paint.count("fillRect("), 1)
+        self.assertIn("p.fillRect(rect(),review::panel())", paint)
+        self.assertIn('QWidget#ReviewToolsHost{background:transparent', review)
+        self.assertIn('QTabBar{background:transparent', review)
         self.assertNotIn('qRound(186 * panelOpacity', review)
 
     def test_top_bar_has_only_one_full_surface_layer(self):
@@ -124,9 +127,11 @@ class CustomizationSchemaTests(unittest.TestCase):
         top_bar = (ROOT / "src" / "ui" / "app" / "TopBar.cpp").read_text(encoding="utf-8")
         self.assertIn('item.first == QStringLiteral("cgplayTopBarSurface")', runtime)
         self.assertNotIn('QLinearGradient sheen', top_bar)
-        self.assertIn('painter.fillRect(rect(), base)', top_bar)
+        self.assertIn('surfaceColor = QStringLiteral("transparent")', runtime)
+        self.assertEqual(top_bar.count("painter.fillRect(rect(),"), 1)
+        self.assertIn('if (review::studio()) painter.fillRect(rect(),', top_bar)
 
-    def test_viewer_chrome_uses_aligned_translucent_shell_backdrop(self):
+    def test_viewer_chrome_uses_shared_toolbar_color_and_aligned_backdrop(self):
         viewer = (ROOT / "src" / "ui" / "viewer" / "ViewerWidget.cpp").read_text(encoding="utf-8")
         renderer = (ROOT / "src" / "common" / "theme" / "BackdropRenderer.cpp").read_text(encoding="utf-8")
         self.assertIn('drawRuntimeBackdrop(painter, rect(), this)', viewer)
@@ -135,15 +140,24 @@ class CustomizationSchemaTests(unittest.TestCase):
         self.assertIn('applicationInt("cgplay.backgroundSaturation", 100)', renderer)
         self.assertIn('applicationInt("cgplay.backgroundBlurRadius", 0)', renderer)
         self.assertIn('applicationInt("cgplay.backgroundVignette", 0)', renderer)
-        self.assertIn('runtimeInt("cgplay.toolbarOpacity", 92)', viewer)
-        self.assertIn('colorCss(toolbarSurface)', viewer)
+        style = (ROOT / "src/common/theme/ReviewStyle.h").read_text(encoding="utf-8")
+        self.assertIn('return token("cgplay.toolbarColor",', style)
+        self.assertIn('applyStyle(_p->toolbar,', viewer)
+        self.assertIn('applyStyle(_p->footer,', viewer)
+        self.assertGreaterEqual(viewer.count('review::bar().name()'), 2)
 
-    def test_timeline_opacity_invalidates_static_layer_cache(self):
-        timeline = (ROOT / "src" / "features" / "timeline" / "TimelineWidget.cpp").read_text(encoding="utf-8")
-        signature_start = timeline.index("const QString themeSignature")
-        signature_end = timeline.index("if (_themeSignature != themeSignature)", signature_start)
-        signature = timeline[signature_start:signature_end]
-        self.assertIn('property("cgplay.timelineOpacity")', signature)
+    def test_timeline_cache_tracks_palette_and_leaves_custom_opacity_to_surface(self):
+        timeline = (ROOT / "src/features/timeline/TimelineWidget.cpp").read_text(encoding="utf-8")
+        runtime = (ROOT / "src/ui/app/ApplicationRuntime.cpp").read_text(encoding="utf-8")
+        self.assertIn('surfaceCssColor(definition.timeline, definition.timelineOpacity)', runtime)
+        self.assertIn('QStringLiteral("cgplayTimelineSurface"), timelineSurfaceCss', runtime)
+        self.assertIn('cache.fill(Qt::transparent)', timeline)
+        self.assertIn('if(review::studio()) p.fillRect(rect(),review::track());', timeline)
+        change = timeline.split("void changeEvent(QEvent* event)", 1)[1].split("QWidget::changeEvent", 1)[0]
+        for event in ("PaletteChange", "StyleChange", "FontChange"):
+            self.assertIn("QEvent::" + event, change)
+        self.assertIn("invalidateStaticLayer()", change)
+        self.assertIn("_staticLayerDirty = true", timeline)
 
     def test_codex_uses_shared_processed_backdrop_cache(self):
         codex = (ROOT / "src" / "plugins" / "codex" / "CodexAgentWorkspace.cpp").read_text(encoding="utf-8")
@@ -157,12 +171,14 @@ class CustomizationSchemaTests(unittest.TestCase):
     def test_compare_and_annotation_toolbars_follow_runtime_theme(self):
         compare = (ROOT / "src" / "ui" / "viewer" / "CompareToolbar.cpp").read_text(encoding="utf-8")
         annotation = (ROOT / "src" / "features" / "annotation" / "AnnotationToolbar.cpp").read_text(encoding="utf-8")
+        style = (ROOT / "src/common/theme/ReviewStyle.h").read_text(encoding="utf-8")
+        for role in ("toolbarColor", "panelColor", "textColor", "borderColor", "accentColor"):
+            self.assertIn('themeColor("cgplay.' + role + '"', compare)
+            self.assertIn('token("cgplay.' + role + '"', style)
+        self.assertIn("review::flatButtons()", annotation)
+        self.assertIn("review::icon(glyphs[i])", annotation)
+        self.assertIn("review::border()", annotation)
         for source in (compare, annotation):
-            self.assertIn('themeColor("cgplay.toolbarColor"', source)
-            self.assertIn('themeColor("cgplay.panelColor"', source)
-            self.assertIn('themeColor("cgplay.textColor"', source)
-            self.assertIn('themeColor("cgplay.borderColor"', source)
-            self.assertIn('themeColor("cgplay.accentColor"', source)
             self.assertIn('&QApplication::paletteChanged', source)
         self.assertNotIn('setStyleSheet("background: #0d1520;")', compare)
         self.assertNotIn('background:rgba(10,14,18,0.50)', annotation)
@@ -288,17 +304,22 @@ class CustomizationSchemaTests(unittest.TestCase):
 
     def test_playback_bar_volume_popup_does_not_override_global_opacity(self):
         playback = (ROOT / "src" / "ui" / "app" / "PlaybackBar.cpp").read_text(encoding="utf-8")
-        self.assertIn('qBound(0, qApp->property("cgplay.toolbarOpacity").toInt(), 100)', playback)
+        popup = playback.split('class VolumePopupWidget', 1)[1].split('class SmoothVolumeSlider', 1)[0]
+        self.assertIn('setAttribute(Qt::WA_TranslucentBackground, true)', popup)
+        self.assertIn('setAutoFillBackground(false)', popup)
+        self.assertNotIn('setWindowOpacity', popup)
+        self.assertNotIn('qApp->setProperty("cgplay.toolbarOpacity"', playback)
         self.assertIn('volumePopup->show()', playback)
         self.assertIn('connect(mutePopupButton, &QToolButton::clicked', playback)
         self.assertIn('_playback->setMute(mutePopupButton->isChecked())', playback)
         self.assertIn('_btnMute->setCheckable(false)', playback)
         self.assertNotIn('_btnMute->setChecked(', playback)
         self.assertIn('mutePopupButton->setChecked(_playback && _playback->isMuted())', playback)
-        self.assertIn('const QIcon stateIcon(renderVolumeIcon(muted))', playback)
-        self.assertIn('_btnMute->setIcon(stateIcon)', playback)
+        self.assertIn('const QIcon stateIcon = review::icon(muted ? Glyph::Muted : Glyph::Speaker)', playback)
+        self.assertIn('_btnMute->setIcon(review::icon(_playback && _playback->isMuted()?Glyph::Muted:Glyph::Speaker))', playback)
         self.assertIn('cgplay.originalIcon', playback)
-        self.assertIn('QColor("#FF5B64")', playback)
+        self.assertIn('updateCommandPresentationState(_btnMute,', playback)
+        self.assertIn('mutePopupButton, &QToolButton::setChecked', playback)
         self.assertIn('cgplay.preserveStateIcon', playback)
         self.assertNotIn('connect(_btnMute, &QToolButton::clicked, this, [this] { _playback->toggleMute(); });', playback)
         self.assertNotIn('_volSlider->setVisible(availableWidth >= 740)', playback)
@@ -309,7 +330,13 @@ class CustomizationSchemaTests(unittest.TestCase):
         playback = (ROOT / "src" / "ui" / "app" / "PlaybackBar.cpp").read_text(encoding="utf-8")
         self.assertNotIn('_btnPlay->setCheckable(true)', playback)
         self.assertNotIn('_btnPlay->setChecked(', playback)
-        self.assertIn('_btnPlay->setIcon(playStateIcon(playing, iconColor))', playback)
+        self.assertIn('_playing ? Glyph::Pause : Glyph::Play', playback)
+        self.assertIn('_btnPlay->setIcon(icon)', playback)
+        self.assertIn('_btnPlay->setProperty("commandId", QStringLiteral("playback.toggle"))', playback)
+        runtime = (ROOT / "src/ui/app/ApplicationRuntime.cpp").read_text(encoding="utf-8")
+        self.assertNotIn('applyNamedButtonStyle(QStringLiteral("PlaybackBarPlayToggle")', runtime)
+        self.assertIn('if (hasOverride) applyButtonStyle(button, styleId)', runtime)
+        self.assertIn('playbackBar->setPlayButtonColors(background, hover, pressed', runtime)
 
     def test_open_media_reuses_probe_for_playlist_and_thumbnail(self):
         app = APPLICATION_CPP.read_text(encoding="utf-8")
@@ -365,8 +392,10 @@ class CustomizationSchemaTests(unittest.TestCase):
         self.assertIn('QStringLiteral("assets/%1.%2")', app)
         self.assertIn('QStringLiteral("themes/assets")', app)
         self.assertIn("mode == 0 && showLeft && showRight", app)
-        self.assertIn("available < 720", topbar)
-        self.assertIn("TopBarStatusDivider", topbar)
+        self.assertIn("const int available = right - left;", topbar)
+        self.assertIn("available >= 32", topbar)
+        self.assertIn("fm.elidedText(_p->title, Qt::ElideMiddle, available - badge)", topbar)
+        self.assertIn("painter.setClipRect(QRect(left, 0, available, height()))", topbar)
         runtime = (ROOT / "src" / "ui" / "app" / "ApplicationRuntime.cpp").read_text(encoding="utf-8")
         self.assertIn('!widget->property("cgplay.preserveStateIcon").toBool()', runtime)
         controller = (ROOT / "src" / "core" / "playback" / "PlaybackController.cpp").read_text(encoding="utf-8")
@@ -439,12 +468,13 @@ class CustomizationSchemaTests(unittest.TestCase):
         self.assertIn('_p->playlist->setMinimumWidth(0)', source)
         self.assertGreaterEqual(source.count('_p->reviewPanel->setMinimumWidth(0)'), 3)
         self.assertIn('_p->playlist->setSizePolicy(QSizePolicy::Ignored', source)
-        self.assertIn(': _p->centerSplitter->mapToGlobal(QPoint(0, 0)).x()', source)
+        self.assertIn(': _p->viewerShell->mapToGlobal(QPoint(0, 0)).x()', source)
         self.assertIn('if (boundary == 1 && !_p->playlist->isVisible())', source)
         self.assertGreaterEqual(source.count('std::clamp(requested, 0, maximum)'), 2)
         self.assertNotIn('kSidePanelCollapseThreshold', source)
-        self.assertIn('qBound(1, sizes[leftIndex], 520)', source)
-        self.assertIn('qBound(1, sizes[rightIndex], 520)', source)
+        self.assertIn('qBound(1, sizes[1], 520)', source)
+        self.assertIn('QPoint(_p->viewerShell->width(), 0)).x()', source)
+        self.assertIn('qBound(1, sizes.constLast(), 520)', source)
         self.assertIn('layout/leftPanelVisible', source)
         self.assertIn('layout/rightPanelVisible', source)
 

@@ -8,6 +8,10 @@ import os
 from pathlib import Path
 import subprocess
 import unittest
+if __package__:
+    from .native_probe_runtime import deploy_runtime
+else:
+    from native_probe_runtime import deploy_runtime
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -38,6 +42,7 @@ RUNNER = r'''
 #include <atomic>
 #include <cstdio>
 #include <functional>
+#include <future>
 #ifdef Q_OS_WIN
 #include <windows.h>
 #endif
@@ -186,6 +191,61 @@ static bool rebuild(const QString& a) {
     return true;
 }
 
+static bool duplicateRebuild(const QString& a, const QString& missing) {
+    delayMs = 350;
+    PlaylistModel model;
+    QStringList paths;
+    for (int i = 0; i < 1000; ++i) paths.append(a);
+    paths.append(missing);
+    int metadataSignals = 0, iconSignals = 0;
+    QObject::connect(&model, &PlaylistModel::dataChanged,
+        [&](const QModelIndex&, const QModelIndex&, const QList<int>& roles) {
+            if (roles.contains(Qt::DecorationRole)) ++iconSignals;
+            else ++metadataSignals;
+        });
+    model.fromJson(session(paths));
+    CHECK(waitUntil([] { return active == 1; }));
+    // Unchanged preview options can be resent while a worker is still busy.
+    model.rebuildThumbnails({});
+    CHECK(waitUntil([&] { return !model.shotAt(999).thumbnail.isNull(); }));
+    const auto cached = model.shotAt(0).thumbnail.cacheKey();
+    model.rebuildThumbnails({});
+    const bool preserved = model.shotAt(0).thumbnail.cacheKey() == cached;
+    CHECK(waitUntil([&] { return !model.shotAt(999).thumbnail.isNull() &&
+        model.findChildren<JobHandle*>().isEmpty(); }));
+    report["preserved"] = preserved;
+    report["iconSignals"] = iconSignals;
+    report["metadataSignals"] = metadataSignals;
+    CHECK(model.shotAt(1000).thumbnail.isNull());
+    CHECK(preserved && probes == 1 && images == 1 && canceled == 0);
+    CHECK(iconSignals == 1 && metadataSignals == 2);
+    CHECK(uiDecodes == 0 && uiProbes == 0 && badMetadata == 0);
+    return true;
+}
+
+static bool frozenRows(const QString& a, const QString& b) {
+#ifdef CGPLAY_PROBE_LEGACY_MODEL
+    return false;
+#else
+    PlaylistModel model;
+    model.fromJson(session({a, b, a}));
+    CHECK(waitUntil([&] { return !model.shotAt(1).thumbnail.isNull() &&
+        !model.shotAt(2).thumbnail.isNull(); }));
+    model.setCurrentIndex(1);
+    model.setStatusColor(2, Qt::blue);
+    const auto expected = model.toJson();
+    const auto writer = model.jsonSnapshot();
+    model.moveDown(1);
+    model.setStatusColor(0, Qt::green);
+    model.clear();
+    auto future = std::async(std::launch::async, writer);
+    const auto actual = future.get();
+    CHECK(actual == expected && actual["current_index"].toInt() == 1);
+    CHECK(model.shotCount() == 0);
+    return true;
+#endif
+}
+
 int main(int argc, char** argv) {
     QApplication app(argc, argv);
     app.setProperty("cgplay.automationBackground", true);
@@ -197,7 +257,9 @@ int main(int argc, char** argv) {
     const QString scenario = argc > 1 ? QString::fromLocal8Bit(argv[1]) : QString();
     const bool ok = scenario == "restore" ? restore(a, b, missing) :
         scenario == "queued-reset" ? queuedReset(a) :
-        scenario == "running-reset" ? runningReset(a) : scenario == "rebuild" && rebuild(a);
+        scenario == "running-reset" ? runningReset(a) :
+        scenario == "duplicate-rebuild" ? duplicateRebuild(a, missing) :
+        scenario == "frozen-rows" ? frozenRows(a, b) : scenario == "rebuild" && rebuild(a);
     QThreadPool::globalInstance()->waitForDone();
     int visible = 0;
     for (auto* widget : QApplication::topLevelWidgets()) if (widget->isVisible() &&
@@ -229,7 +291,8 @@ class PlaylistRestorePerformance(unittest.TestCase):
         source = ARTIFACT / "source"
         build = ARTIFACT / "build"
         source.mkdir(parents=True, exist_ok=True)
-        (source / "runner.cpp").write_text(RUNNER, encoding="utf-8")
+        legacy = "#define CGPLAY_PROBE_LEGACY_MODEL\n" if BASELINE else ""
+        (source / "runner.cpp").write_text(legacy + RUNNER, encoding="utf-8")
         paths = [MODEL_ROOT / "src/features/playlist/PlaylistModel.cpp",
                  MODEL_ROOT / "src/features/playlist/PlaylistModel.h",
                  ROOT / "src/common/jobs/JobSystem.cpp", ROOT / "src/common/jobs/JobSystem.h"]
@@ -254,18 +317,21 @@ class PlaylistRestorePerformance(unittest.TestCase):
             if result.returncode:
                 raise AssertionError(f"{name} failed:\n{result.stdout[-6000:]}\n{result.stderr[-2000:]}")
         cls.runner = build / "Release/playlist_restore_runner.exe"
+        deploy_runtime(cls.runner, QT)
 
     def run_scenario(self, scenario):
         env = os.environ.copy()
         env["PATH"] = str(QT / "bin") + os.pathsep + env.get("PATH", "")
         env["QT_QPA_PLATFORM"] = "offscreen"
+        env["QT_PLUGIN_PATH"] = str(QT / "plugins")
         result = subprocess.run([str(self.runner), scenario], cwd=ARTIFACT, env=env,
                                 capture_output=True, text=True, encoding="utf-8", errors="replace",
                                 creationflags=NO_WINDOW, timeout=20)
         (ARTIFACT / f"{scenario}.log").write_text(result.stdout + result.stderr, encoding="utf-8")
+        self.assertTrue(result.stdout.strip(), f"Native playlist exit {result.returncode}: {result.stderr}")
         data = json.loads(result.stdout.strip().splitlines()[-1])
         (ARTIFACT / f"{scenario}.json").write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-        evidence_root = ROOT / "tests/artifacts/player_optimize_20260912/playlist_restore"
+        evidence_root = ARTIFACT.parent if BASELINE else ARTIFACT
         baseline_report = evidence_root / "baseline/restore.json"
         current_report = evidence_root / "restore.json"
         if scenario == "restore" and baseline_report.exists() and current_report.exists():
@@ -309,6 +375,16 @@ class PlaylistRestorePerformance(unittest.TestCase):
         if BASELINE:
             self.skipTest("Baseline records the controlled synchronous restore regression only")
         self.run_scenario("rebuild")
+
+    def test_duplicate_rebuild_keeps_inflight_and_complete_icons(self):
+        if BASELINE:
+            self.skipTest("Baseline records the controlled synchronous restore regression only")
+        self.run_scenario("duplicate-rebuild")
+
+    def test_snapshot_preserves_selection_order_and_status_after_clear(self):
+        if BASELINE:
+            self.skipTest("Baseline records the controlled synchronous restore regression only")
+        self.run_scenario("frozen-rows")
 
 
 if __name__ == "__main__":

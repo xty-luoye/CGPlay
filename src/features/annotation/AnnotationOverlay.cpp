@@ -1,7 +1,10 @@
 ﻿// CGPlay AnnotationOverlay.cpp — 批注 QPainter 绘制 + 鼠标交互
 
 #include "AnnotationOverlay.h"
+#include <utility>
 #include "AnnotationManager.h"
+#include "ReviewIndex.h"
+#include "../../common/theme/ReviewStyle.h"
 
 #include <QPainter>
 #include <QPainterPath>
@@ -27,6 +30,15 @@ AnnotationOverlay::AnnotationOverlay(AnnotationManager* mgr, QWidget* parent)
     setAttribute(Qt::WA_TranslucentBackground, true);
     setMouseTracking(true);
     setFocusPolicy(Qt::NoFocus);
+    setObjectName(QStringLiteral("ReviewOverlay"));
+    if (_mgr) {
+        auto rebuild=[this] {
+            _ordinals=review::ordinals(_mgr->all());
+            update();
+        };
+        connect(_mgr,&AnnotationManager::dataChanged,this,rebuild);
+        rebuild();
+    }
 }
 
 // ─── View Transform ───────────────────────────────────────────────────────────
@@ -101,10 +113,28 @@ void AnnotationOverlay::paintEvent(QPaintEvent*)
     QPainter p(this);
     p.setRenderHint(QPainter::Antialiasing);
 
-    // Draw existing annotations
-    for (const auto& ann : _annotations) {
-        bool sel = (ann.id == _selectedId);
+    // Paint selection handles only for the explicit edit target. The badge
+    // also follows the first item on this frame when no such target is here.
+    const AnnotationItem* highlighted = _annotations.isEmpty() ? nullptr : &_annotations.constFirst();
+    for (const auto& ann : std::as_const(_annotations)) {
+        const bool sel = !_selectedId.isEmpty() && ann.id == _selectedId;
+        if (sel) highlighted = &ann;
         _drawAnnotation(p, ann, sel);
+    }
+
+    // Draw the UI badges in logical pixels. Neither zoom nor exporting an
+    // annotated frame should change the authored strokes or store a badge.
+    p.setFont(review::font(14,QFont::Bold,true));
+    for (const auto& ann : std::as_const(_annotations)) {
+        const auto box=_badge(ann);
+        if (box.isEmpty() || !box.intersects(rect())) continue;
+        const auto color = &ann == highlighted ? review::accent() :
+            ann.status==ReviewStatus::Resolved ? QColor("#87c9b9") : QColor("#e6b184");
+        p.setPen(Qt::NoPen);
+        p.setBrush(color);
+        p.drawRoundedRect(box,box.height()/2.,box.height()/2.);
+        p.setPen(color.lightness()>125?QColor("#211b16"):QColor(Qt::white));
+        p.drawText(box,Qt::AlignCenter,review::number(_ordinals.value(ann.id)));
     }
 
     // Draw in-progress shape (from mouse drag)
@@ -128,7 +158,7 @@ void AnnotationOverlay::_drawAnnotation(QPainter& p, const AnnotationItem& ann,
     if (ann.points.isEmpty()) return;
 
     double penW = isSelected ? qMax(2.0, 3.0 * _currentZoom()) : qMax(1.5, 2.0 * _currentZoom());
-    QColor color = isSelected ? QColor(0, 160, 255, 200) : ann.color;
+    const QColor color = ann.color;
 
     switch (ann.type) {
     case AnnotationType::Arrow:     _drawArrow(p, ann.points, color, penW, isSelected); break;
@@ -360,8 +390,37 @@ QPointF AnnotationOverlay::_clampToVideo(QPointF wtPt) const
     return widgetToImg(wtPt);
 }
 
+QRectF AnnotationOverlay::_badge(const AnnotationItem& ann) const
+{
+    if (ann.points.isEmpty() || !_ordinals.contains(ann.id)) return {};
+    QPointF at=imgToWidget(ann.points.first());
+    if (ann.type==AnnotationType::Circle && ann.points.size()>1) {
+        const qreal r=QLineF(at,imgToWidget(ann.points[1])).length();
+        at+=QPointF(.707*r,-.707*r);
+    } else if (ann.type==AnnotationType::Rectangle && ann.points.size()>1) {
+        at=QRectF(at,imgToWidget(ann.points[1])).normalized().topRight();
+    } else if (ann.type==AnnotationType::Text) at+=QPointF(-14,-18);
+    const int digits=review::number(_ordinals.value(ann.id)).size();
+    const qreal w=34.+qMax(0,digits-2)*9.;
+    if (!QRectF(rect()).adjusted(-1,-1,1,1).contains(at)) return {};
+    const qreal x=qBound(0.,at.x()-w*.5,qMax(0.,width()-w));
+    const qreal y=qBound(0.,at.y()-17.,qMax(0.,height()-34.));
+    return {x,y,w,34.};
+}
+
 void AnnotationOverlay::mousePressEvent(QMouseEvent* event)
 {
+    if (event->button()==Qt::LeftButton && !event->modifiers()) {
+        for (auto it=_annotations.crbegin();it!=_annotations.crend();++it) {
+            if (!_badge(*it).contains(event->position())) continue;
+            const QString id=it->id;
+            _drawing=false;
+            _drawPts.clear();
+            Q_EMIT annotationSelected(id);
+            event->accept();
+            return;
+        }
+    }
     if (_toolMode == ToolMode::Select) {
         // Hit test existing annotations
         QPointF imgPt = widgetToImg(event->pos());

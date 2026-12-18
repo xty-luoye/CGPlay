@@ -28,6 +28,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QProcess>
+#include <QPointer>
 #include <QDebug>
 #include <QStandardPaths>
 #include <QUuid>
@@ -35,6 +36,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <limits>
 
 #if CGPLAY_HAS_TLRENDER
   #if __has_include(<tlRender/Core/Version.h>)
@@ -70,6 +72,21 @@ constexpr int kSystemTickIntervalIdleMs = 100;
 constexpr int kUiTickIntervalActiveMs = 16;
 constexpr int kUiTickIntervalPausedMs = 50;
 constexpr int kUiTickIntervalIdleMs = 100;
+
+#if CGPLAY_HAS_TLRENDER
+// Sequence sources can start at an arbitrary number. The public frame is
+// always zero-based, in the timeline duration's rate.
+int sourceFrameIndex(const tl::Player& player, int total)
+{
+    const auto& range = player.getTimeRange();
+    const double rate = range.duration().rate();
+    const double offset = player.getCurrentTime().value_rescaled_to(rate) -
+        range.start_time().value_rescaled_to(rate);
+    if (!std::isfinite(offset)) return 0;
+    return static_cast<int>(std::llround(std::clamp(offset, 0., double(std::max(0, total - 1)))));
+}
+
+#endif
 
 #if CGPLAY_HAS_TLRENDER && CGPLAY_HAS_FTK
 struct PlayerConfiguration {
@@ -264,23 +281,28 @@ bool isPngEncodedMov(JobContext& context, const QString& path)
     return codec == QStringLiteral("png");
 }
 
+QDir transcodeCacheDirectory()
+{
+    QString root;
+    if (QCoreApplication::applicationName().startsWith(QStringLiteral("CGPlayAutomation_")))
+        root = qEnvironmentVariable("CGPLAY_TRANSCODE_CACHE_TEST_ROOT");
+    if (!QDir::isAbsolutePath(root)) root = QStandardPaths::writableLocation(QStandardPaths::CacheLocation);
+    if (root.isEmpty()) root = QDir::tempPath() + QStringLiteral("/CGPlay");
+    const QDir dir(QDir(root).filePath(QStringLiteral("transcode")));
+    QDir().mkpath(dir.absolutePath());
+    return dir;
+}
+
 QString pngMovCachePath(const QString& path)
 {
     const QFileInfo fileInfo(path);
     const QString key = QStringLiteral("%1|%2|%3")
-        .arg(fileInfo.absoluteFilePath())
-        .arg(fileInfo.size())
-        .arg(fileInfo.lastModified().toMSecsSinceEpoch());
+        .arg(fileInfo.absoluteFilePath(), QString::number(fileInfo.size()),
+             QString::number(fileInfo.lastModified().toMSecsSinceEpoch()));
     const QByteArray digest = QCryptographicHash::hash(key.toUtf8(), QCryptographicHash::Sha1).toHex();
 
-    QString root = QStandardPaths::writableLocation(QStandardPaths::CacheLocation);
-    if (root.isEmpty()) {
-        root = QDir::tempPath() + QStringLiteral("/CGPlay");
-    }
-    QDir dir(root);
-    dir.mkpath(QStringLiteral("transcode"));
-    dir.cd(QStringLiteral("transcode"));
-    return dir.filePath(QStringLiteral("png_rgba_%1_prores4444.mov").arg(QString::fromLatin1(digest.left(16))));
+    return transcodeCacheDirectory().filePath(
+        QStringLiteral("png_rgba_%1_prores4444.mov").arg(QString::fromLatin1(digest.left(16))));
 }
 
 QString uniqueTranscodeTempPath(const QString& cachePath, const QString& suffix)
@@ -320,6 +342,20 @@ JobOutcome ensurePngMovCache(JobContext& context, const QString& path, bool know
         qInfo() << "[PlaybackController] Using cached PNG MOV transcode:" << cachePath;
         return JobOutcome::success(cachePath);
     }
+
+    // Conversion may take minutes. Never steal a live writer's lock based
+    // on its age. A second window reuses the result after acquiring it.
+    QLockFile cacheLock(cachePath + QStringLiteral(".lock"));
+    cacheLock.setStaleLockTime(0);
+    while (!cacheLock.tryLock(100)) {
+        if (context.shouldStop())
+            return context.isCancellationRequested() ? JobOutcome::canceled() : JobOutcome::timedOut();
+        if (cacheLock.error() != QLockFile::LockFailedError)
+            return JobOutcome::failure(QStringLiteral("cache-lock"), QStringLiteral("Cannot lock PNG MOV cache"));
+    }
+    if (hasUsableVideoStream(context, ffprobe, cachePath)) return JobOutcome::success(cachePath);
+    if (context.shouldStop())
+        return context.isCancellationRequested() ? JobOutcome::canceled() : JobOutcome::timedOut();
 
     const QString tempPath = uniqueTranscodeTempPath(cachePath, QStringLiteral(".tmp.mov"));
     qInfo() << "[PlaybackController] Transcoding PNG MOV for playback:" << path << "->" << cachePath;
@@ -365,10 +401,19 @@ JobOutcome ensurePngMovCache(JobContext& context, const QString& path, bool know
             QStringLiteral("Transcode produced an unusable cache"));
     }
 
-    QFile::remove(cachePath);
+    if (QFileInfo::exists(cachePath) && hasUsableVideoStream(context, ffprobe, cachePath)) {
+        QFile::remove(tempPath);
+        return JobOutcome::success(cachePath);
+    }
+    if (context.shouldStop()) {
+        QFile::remove(tempPath);
+        return context.isCancellationRequested() ? JobOutcome::canceled() : JobOutcome::timedOut();
+    }
+    if (QFileInfo::exists(cachePath)) QFile::remove(cachePath);
     if (!QFile::rename(tempPath, cachePath)) {
         qWarning() << "[PlaybackController] Cannot move PNG/RGBA MOV cache into place:" << cachePath;
         QFile::remove(tempPath);
+        if (hasUsableVideoStream(context, ffprobe, cachePath)) return JobOutcome::success(cachePath);
         return JobOutcome::failure(
             QStringLiteral("cache-commit-failed"),
             QStringLiteral("Cannot move transcode cache into place"));
@@ -382,16 +427,11 @@ QString av1CachePath(const QString& path)
 {
     const QFileInfo fileInfo(path);
     const QString key = QStringLiteral("av1|%1|%2|%3")
-        .arg(fileInfo.absoluteFilePath())
-        .arg(fileInfo.size())
-        .arg(fileInfo.lastModified().toMSecsSinceEpoch());
+        .arg(fileInfo.absoluteFilePath(), QString::number(fileInfo.size()),
+             QString::number(fileInfo.lastModified().toMSecsSinceEpoch()));
     const QByteArray digest = QCryptographicHash::hash(key.toUtf8(), QCryptographicHash::Sha1).toHex();
-    QString root = QStandardPaths::writableLocation(QStandardPaths::CacheLocation);
-    if (root.isEmpty()) root = QDir::tempPath() + QStringLiteral("/CGPlay");
-    QDir dir(root);
-    dir.mkpath(QStringLiteral("transcode"));
-    dir.cd(QStringLiteral("transcode"));
-    return dir.filePath(QStringLiteral("av1_%1_h264.mp4").arg(QString::fromLatin1(digest.left(16))));
+    return transcodeCacheDirectory().filePath(
+        QStringLiteral("av1_%1_h264.mp4").arg(QString::fromLatin1(digest.left(16))));
 }
 
 JobOutcome ensureAv1Cache(JobContext& context, const QString& path)
@@ -409,15 +449,19 @@ JobOutcome ensureAv1Cache(JobContext& context, const QString& path)
     // loser waits and reuses the completed cache instead of reporting a
     // spurious commit failure.
     QLockFile cacheLock(cachePath + QStringLiteral(".lock"));
-    cacheLock.setStaleLockTime(60 * 1000);
+    cacheLock.setStaleLockTime(0);
     while (!cacheLock.tryLock(100)) {
         if (context.shouldStop()) {
-            return JobOutcome::canceled(QStringLiteral("AV1 cache wait canceled"));
+            return context.isCancellationRequested() ? JobOutcome::canceled() : JobOutcome::timedOut();
         }
+        if (cacheLock.error() != QLockFile::LockFailedError)
+            return JobOutcome::failure(QStringLiteral("cache-lock"), QStringLiteral("Cannot lock AV1 cache"));
     }
     if (hasUsableVideoStream(context, ffprobe, cachePath)) {
         return JobOutcome::success(cachePath);
     }
+    if (context.shouldStop())
+        return context.isCancellationRequested() ? JobOutcome::canceled() : JobOutcome::timedOut();
 
     const QString tempPath = uniqueTranscodeTempPath(cachePath, QStringLiteral(".tmp.mp4"));
     context.reportProgress(10, QStringLiteral("Preparing AV1 playback"));
@@ -443,6 +487,10 @@ JobOutcome ensureAv1Cache(JobContext& context, const QString& path)
     // The cache is locked and has already been validated as absent/invalid.
     // Remove only an invalid stale file so a valid cache is never destroyed.
     if (QFileInfo::exists(cachePath) && !hasUsableVideoStream(context, ffprobe, cachePath)) {
+        if (context.shouldStop()) {
+            QFile::remove(tempPath);
+            return context.isCancellationRequested() ? JobOutcome::canceled() : JobOutcome::timedOut();
+        }
         QFile::remove(cachePath);
     }
     if (!QFile::rename(tempPath, cachePath)) {
@@ -471,6 +519,7 @@ struct PlaybackController::Private
     PlaybackServiceSignals* signalProxy = nullptr;
 
 #if CGPLAY_HAS_TLRENDER
+    std::shared_ptr<tl::System> timelineSystem;
     QString startupVideoPath;
     bool startupHardware = false;
     QDateTime startupModified;
@@ -488,6 +537,10 @@ struct PlaybackController::Private
 #endif
 
     QString currentPath;
+    QString comparePath;
+    double compareSequenceFps = 0.;
+    float lastVideoPercent = -1.F;
+    float lastAudioPercent = -1.F;
     bool hardwareRequested = false;
     QPointer<JobHandle> transcodeJob;
     quint64 openGeneration = 0;
@@ -582,6 +635,9 @@ PlaybackController::PlaybackController(
 #if CGPLAY_HAS_TLRENDER
     // Initialize tlRender (registers IO plugins, audio, GL, OTIO types, System)
     tl::init(_p->context);
+    // The registered system belongs to this context for its entire lifetime.
+    // Resolve it once, outside the 2 ms timer.
+    _p->timelineSystem = _p->context->getSystem<tl::System>();
 #endif
 
     // v1.1: 确保 ThreadPool 已初始化
@@ -616,10 +672,7 @@ void PlaybackController::timerEvent(QTimerEvent* event)
     if (event->timerId() == _p->systemTickId) {
         QObject::timerEvent(event);
 #if CGPLAY_HAS_TLRENDER
-        if (_p->context && _p->player) {
-            auto system = _p->context->getSystem<tl::System>();
-            if (system) system->tick();
-        }
+        if (_p->player && _p->timelineSystem) _p->timelineSystem->tick();
 #endif
     } else {
         QObject::timerEvent(event);
@@ -778,33 +831,33 @@ void PlaybackController::openFile(
 {
     if (path.isEmpty()) return;
 
+    cancelPendingOpen();
     QFileInfo fi(path);
-    if (!fi.exists()) {
+    if (!fi.isFile()) {
         qWarning() << "[PlaybackController] File not found:" << path;
         Q_EMIT fileOpenFailed(path, QStringLiteral("File not found: %1").arg(path));
         return;
     }
 
-    if (_p->transcodeJob) {
-        _p->transcodeJob->cancel();
-        _p->transcodeJob.clear();
-    }
-    ++_p->openGeneration;
-    _destroyPlayer();
-    _resetMediaState();
     _createPlayer(path, sequenceFpsOverride, {}, codecHint, tryHardware);
 }
 
 bool PlaybackController::hardwareDecodeRequested() const { return _p->hardwareRequested; }
+const QObject* PlaybackController::pendingConversion() const { return _p->transcodeJob.data(); }
 
-void PlaybackController::closeFile()
+void PlaybackController::cancelPendingOpen()
 {
-    const bool hadMedia = !_p->currentPath.isEmpty() || isValid();
+    ++_p->openGeneration;
     if (_p->transcodeJob) {
         _p->transcodeJob->cancel();
         _p->transcodeJob.clear();
     }
-    ++_p->openGeneration;
+}
+
+void PlaybackController::closeFile()
+{
+    const bool hadMedia = !_p->currentPath.isEmpty() || isValid();
+    cancelPendingOpen();
     _destroyPlayer();
     _p->currentPath.clear();
     _resetMediaState();
@@ -845,7 +898,6 @@ void PlaybackController::_createPlayer(
     bool tryHardware)
 {
     const QString sourcePath = logicalPath.isEmpty() ? path : logicalPath;
-    _p->currentPath = sourcePath;
 
 #if CGPLAY_HAS_TLRENDER && CGPLAY_HAS_FTK
     auto openWithTlRender = [&](const QString& mediaPath) -> bool {
@@ -950,18 +1002,25 @@ void PlaybackController::_createPlayer(
 
         auto& tr = player->getTimeRange();
         const double fps = tr.duration().rate();
-        const int total = static_cast<int>(tr.duration().value());
-        if (fps <= 0.0 || total <= 0) {
+        const double duration = tr.duration().value();
+        if (!std::isfinite(fps) || fps <= 0.0 || !std::isfinite(duration) ||
+            duration < 1.0 || duration > std::numeric_limits<int>::max()) {
             qWarning() << "[PlaybackController] Player opened with invalid time range:"
-                       << mediaPath << "fps=" << fps << "frames=" << total;
+                       << mediaPath << "fps=" << fps << "frames=" << duration;
             player->stop();
             return false;
         }
 
-        _p->player = player;
-        _p->hardwareRequested = tryHardware;
+        const int total = static_cast<int>(duration);
         player->setVolume(_p->volume);
         player->setMute(_p->muted);
+        // An existing file can still be rejected by the native reader or a
+        // compatibility conversion. Commit only a fully constructed player.
+        _destroyPlayer();
+        _p->currentPath = sourcePath;
+        _resetMediaState();
+        _p->player = player;
+        _p->hardwareRequested = tryHardware;
         if (_p->cache) {
             _p->cache->onCacheInfoChanged(0.0f, 0.0f);
         }
@@ -970,9 +1029,9 @@ void PlaybackController::_createPlayer(
             auto* growth = new QTimer(this);
             growth->setSingleShot(true);
             const bool largeFrames = timeline->getIOInfo().video.front().size.w > 4096;
-            connect(growth, &QTimer::timeout, this, [this, growth, largeFrames, generation = _p->openGeneration,
+            connect(growth, &QTimer::timeout, this, [this, growth, largeFrames, owner = std::weak_ptr<tl::Player>(player),
                 normalAudioGB, waitingForRestore = false, expected = _p->player->getCacheOptions()]() mutable {
-                if (generation != _p->openGeneration || !_p->player) {
+                if (!_p->player || owner.lock() != _p->player) {
                     growth->deleteLater();
                     return;
                 }
@@ -1022,11 +1081,14 @@ void PlaybackController::_createPlayer(
         _applyPlaybackOptions();
 
         Q_EMIT fileOpened(sourcePath);
-        Q_EMIT playerReady(_p->player);
+        if (_p->player != player) return true;
+        Q_EMIT playerReady(player);
+        if (_p->player != player) return true;
 
-        // Report initial info
+        // Restore and OTIO handlers may have sought synchronously. Report
+        // their actual playhead instead of briefly publishing frame zero.
         Q_EMIT fpsChanged(fps);
-        Q_EMIT currentFrameChanged(0, total);
+        Q_EMIT currentFrameChanged(currentFrame(), total);
         Q_EMIT playbackOptionsChanged(_p->speedMultiplier, _p->loopMode);
         _p->fpsStub   = fps;
         _p->totalStub = total;
@@ -1044,7 +1106,7 @@ void PlaybackController::_createPlayer(
                 [this, job, path, sourcePath, sequenceFpsOverride, generation](const JobOutcome& outcome) {
                     job->deleteLater();
                     if (_p->transcodeJob == job) _p->transcodeJob.clear();
-                    if (generation != _p->openGeneration || _p->currentPath != sourcePath) return;
+                    if (generation != _p->openGeneration) return;
                     if (!outcome.succeeded()) {
                         Q_EMIT fileOpenFailed(sourcePath, outcome.errorMessage.isEmpty()
                             ? QStringLiteral("AV1 conversion did not complete.") : outcome.errorMessage);
@@ -1085,7 +1147,7 @@ void PlaybackController::_createPlayer(
                 if (_p->transcodeJob == job) {
                     _p->transcodeJob.clear();
                 }
-                if (generation != _p->openGeneration || _p->currentPath != sourcePath) {
+                if (generation != _p->openGeneration) {
                     return;
                 }
                 if (!outcome.succeeded()) {
@@ -1102,7 +1164,6 @@ void PlaybackController::_createPlayer(
                     Q_EMIT fileOpenFailed(sourcePath, QStringLiteral("Media conversion returned no playable file."));
                     return;
                 }
-                _destroyPlayer();
                 _createPlayer(cachePath, sequenceFpsOverride, sourcePath, QStringLiteral("prores"));
             });
         return;
@@ -1112,6 +1173,9 @@ void PlaybackController::_createPlayer(
     }
 #else
     qWarning() << "[PlaybackController] tlRender not available; stub mode for" << path;
+    _destroyPlayer();
+    _p->currentPath = sourcePath;
+    _resetMediaState();
     Q_EMIT fileOpened(sourcePath);
     _p->frameStub = 0;
     _p->totalStub = 100;
@@ -1124,6 +1188,9 @@ void PlaybackController::_createPlayer(
 void PlaybackController::_destroyPlayer()
 {
     _p->hardwareRequested = false;
+    _p->comparePath.clear();
+    _p->compareSequenceFps = 0.;
+    _p->lastVideoPercent = _p->lastAudioPercent = -1.F;
 #if CGPLAY_HAS_TLRENDER
     _p->cacheInfoObserver.reset();
     if (_p->player) {
@@ -1166,6 +1233,11 @@ void PlaybackController::_connectPlayer()
         {
             const float videoPercent = value.videoPercentage;
             const float audioPercent = value.audioPercentage;
+            // The native cache also notifies on range movement. The public
+            // percentage signal has no new information in that case.
+            if (_p->lastVideoPercent == videoPercent && _p->lastAudioPercent == audioPercent) return;
+            _p->lastVideoPercent = videoPercent;
+            _p->lastAudioPercent = audioPercent;
             if (_p->cache) {
                 _p->cache->onCacheInfoChanged(videoPercent, audioPercent);
             }
@@ -1185,21 +1257,7 @@ void PlaybackController::_tickTimer()
             _updateTimerCadence();
         }
 
-        // Poll player state from UI timer (same pattern as DJV)
-        auto& ct = _p->player->getCurrentTime();
-        // tlRender keeps the source time in the sequence's absolute frame
-        // domain (for example, an EXR sequence named 0101..0132 starts at
-        // frame 101).  The public playback API and UI use a zero-based frame
-        // relative to the opened source.  Convert in the timeline rate before
-        // emitting the frame so timecode, seek, A/B points and cache read-ahead
-        // all share the same contract.
-        const auto& range = _p->player->getTimeRange();
-        const double displayRate = range.duration().rate();
-        const double absoluteFrame = ct.value_rescaled_to(displayRate);
-        const double sourceStart = range.start_time().value_rescaled_to(displayRate);
-        const int lastFrame = std::max(0, _p->totalStub - 1);
-        int frame = std::clamp(
-            static_cast<int>(std::llround(absoluteFrame - sourceStart)), 0, lastFrame);
+        int frame = sourceFrameIndex(*_p->player, _p->totalStub);
         if (frame != _p->frameStub) {
             _p->frameStub = frame;
             _enforceLoopBounds();
@@ -1267,7 +1325,16 @@ bool PlaybackController::isValid() const
 #endif
 }
 
-int PlaybackController::currentFrame() const { return _p->frameStub; }
+int PlaybackController::currentFrame() const
+{
+#if CGPLAY_HAS_TLRENDER && CGPLAY_HAS_FTK
+    // Paused seeks commit in tlRender before the next UI tick. A save or
+    // note created in the same event must already see that exact frame.
+    if (_p->player && _p->player->getPlayback() == tl::Playback::Stop)
+        return sourceFrameIndex(*_p->player, _p->totalStub);
+#endif
+    return _p->frameStub;
+}
 int PlaybackController::totalFrames()  const { return _p->totalStub; }
 double PlaybackController::fps()       const { return _p->fpsStub;   }
 double PlaybackController::speedMultiplier() const { return _p->speedMultiplier; }
@@ -1481,30 +1548,37 @@ void PlaybackController::_applyPlaybackOptions()
 
 void PlaybackController::setInPoint(int frame)
 {
-    _p->inPoint = std::max(0, std::min(frame, (int)_p->totalStub - 1));
+    frame = std::clamp(frame, 0, std::max(0, _p->totalStub - 1));
+    if (frame == _p->inPoint) return;
+    _p->inPoint = frame;
     Q_EMIT inOutPointsChanged(_p->inPoint, _p->outPoint);
 }
 
 void PlaybackController::setOutPoint(int frame)
 {
-    _p->outPoint = std::max(0, std::min(frame, (int)_p->totalStub - 1));
+    frame = std::clamp(frame, 0, std::max(0, _p->totalStub - 1));
+    if (frame == _p->outPoint) return;
+    _p->outPoint = frame;
     Q_EMIT inOutPointsChanged(_p->inPoint, _p->outPoint);
 }
 
 void PlaybackController::clearInPoint()
 {
+    if (!hasInPoint()) return;
     _p->inPoint = -1;
     Q_EMIT inOutPointsChanged(_p->inPoint, _p->outPoint);
 }
 
 void PlaybackController::clearOutPoint()
 {
+    if (!hasOutPoint()) return;
     _p->outPoint = -1;
     Q_EMIT inOutPointsChanged(_p->inPoint, _p->outPoint);
 }
 
 void PlaybackController::clearInOutPoints()
 {
+    if (!hasInPoint() && !hasOutPoint()) return;
     _p->inPoint = -1;
     _p->outPoint = -1;
     Q_EMIT inOutPointsChanged(_p->inPoint, _p->outPoint);
@@ -1549,35 +1623,74 @@ void PlaybackController::_enforceLoopBounds()
 }
 
 // ─── Compare ────────────────────────────────────────────────────────────────────
-void PlaybackController::setCompareFile(const QString& path)
+std::function<bool()> PlaybackController::prepareCompare(const QString& path, int timeMode, double sequenceFps)
 {
 #if CGPLAY_HAS_TLRENDER && CGPLAY_HAS_FTK
-    if (!_p->player || path.isEmpty()) return;
-
+    if (path.isEmpty() || !QFileInfo(path).isFile() || !_p->context) return {};
     try {
-        tl::Options tlOpts;
-        auto compareTimeline = tl::Timeline::create(
-            _p->context, nativePlaybackPath(_p->context, path, tlOpts), tlOpts);
-
-        if (compareTimeline) {
-            std::vector<std::shared_ptr<tl::Timeline>> compareList;
-            compareList.push_back(compareTimeline);
-            _p->player->setCompare(compareList);
-            _p->player->setCompareTime(tl::CompareTime::Relative);
+        tl::Options options;
+        if (sequenceFps > 0.) {
+            options.ioOptions["SeqIO/DefaultSpeed"] = QString::number(sequenceFps, 'f', 3).toStdString();
+#if TLRENDER_VERSION_MAJOR > 0 || TLRENDER_VERSION_MINOR >= 27
+            options.ioOptions["SeqIO/SpeedOverride"] = QString::number(sequenceFps, 'g', 17).toStdString();
+#endif
         }
+        const auto source = nativePlaybackPath(_p->context, path, options);
+        auto timeline = tl::Timeline::create(_p->context, source, options);
+        if (!timeline || timeline->getIOInfo().video.empty() ||
+            timeline->getTimeRange().duration().value() <= 0.) return {};
+        const double rate = source.isSeq() ? timeline->getTimeRange().duration().rate() : 0.;
+        return [this, owner = QPointer<PlaybackController>(this), timeline, path, timeMode, rate] {
+            if (!owner || !_p->player) return false;
+            try {
+                _p->player->setCompare({timeline});
+                setCompareTime(timeMode);
+                _p->comparePath = path;
+                _p->compareSequenceFps = rate;
+                return hasCompare();
+            } catch (const std::exception& e) {
+                qWarning() << "[PlaybackController] Cannot attach B:" << e.what();
+                return false;
+            }
+        };
     } catch (const std::exception& e) {
-        qWarning() << "[PlaybackController] Failed to set compare file:" << e.what();
+        qWarning() << "[PlaybackController] Cannot open B:" << e.what();
     }
 #endif
+    return {};
+}
+
+void PlaybackController::setCompareFile(const QString& path)
+{
+    if (!isValid()) return;
+    if (auto apply = prepareCompare(path)) apply();
+}
+
+QString PlaybackController::comparePath() const
+{
+    return hasCompare() ? _p->comparePath : QString();
+}
+
+double PlaybackController::compareSequenceFps() const
+{
+    return hasCompare() ? _p->compareSequenceFps : 0.;
+}
+
+int PlaybackController::compareTimeMode() const
+{
+#if CGPLAY_HAS_TLRENDER
+    if (_p->player && _p->player->getCompareTime() == tl::CompareTime::Absolute) return 1;
+#endif
+    return 0;
 }
 
 void PlaybackController::clearCompare()
 {
 #if CGPLAY_HAS_TLRENDER
-    if (_p->player) {
-        _p->player->setCompare({});
-    }
+    if (_p->player && hasCompare()) _p->player->setCompare({});
 #endif
+    _p->comparePath.clear();
+    _p->compareSequenceFps = 0.;
 }
 
 bool PlaybackController::hasCompare() const

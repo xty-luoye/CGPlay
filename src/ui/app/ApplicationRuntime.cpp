@@ -2,6 +2,11 @@
 #include "ApplicationRuntimeSupport.h"
 
 #include "SecondaryWindow.h"
+#include "TopBar.h"
+#include "playlist/PlaylistPanel.h"
+#include "annotation/ReviewPanel.h"
+#include "PlaybackBar.h"
+#include "common/theme/ReviewStyle.h"
 
 #include "common/core/OverlayRuntimeDebug.h"
 #include "common/core/ServiceLocator.h"
@@ -194,7 +199,7 @@ Application::Application(int& argc, char** argv)
         previousStartupPhaseMs = elapsedMs;
     };
     setApplicationName("CGPlay");
-    setApplicationVersion("1.0.8.04");
+    setApplicationVersion("1.0.9");
     setOrganizationName("CGPlay");
     _initStyle();
     _parseArgs();
@@ -1310,7 +1315,7 @@ void Application::_initStyle()
         QMenu::separator { height: 1px; background: rgba(255,255,255,0.07); margin: 4px 10px; }
         QSplitter::handle { background: transparent; border: none; }
         QSplitter::handle:hover { background: transparent; border: none; }
-        QStatusBar { background: rgba(10,14,18,0.82); color: #B8C2CE; border-top: 1px solid rgba(255,255,255,0.08); min-height: 30px; }
+        QStatusBar { background: rgba(10,14,18,0.82); color: #B8C2CE; border-top: 1px solid rgba(255,255,255,0.08); min-height: 36px; }
         QStatusBar::item { border: none; }
         QStatusBar QLabel { color: #B8C2CE; padding: 2px 8px; font-size: 11px; background: transparent; }
         QListView { background: transparent; color: #D8DEE7; border: none; outline: none; }
@@ -1610,13 +1615,15 @@ void Application::refreshAppearanceSettings()
             QEvent paletteChange(QEvent::PaletteChange);
             QCoreApplication::sendEvent(viewer, &paletteChange);
         }
-        const QString surfaceStyle = QStringLiteral("background:%1;");
+        const QString surfaceStyle = QStringLiteral("QWidget#%1{background:%2;}");
         for (const auto& item : {std::pair<QString, QString>{QStringLiteral("cgplayTopBarSurface"), toolbarSurfaceCss}, {QStringLiteral("cgplayCustomToolbar"), toolbarSurfaceCss}, {QStringLiteral("cgplayPlaylistSurface"), panelSurfaceCss}, {QStringLiteral("cgplayTimelineSurface"), timelineSurfaceCss}, {QStringLiteral("cgplayPlaybackBarSurface"), toolbarSurfaceCss}}) {
             if (auto* surface = _mainWindow->findChild<QWidget*>(item.first)) {
                 prepareTransparentSurface(surface);
-                surface->setStyleSheet(surfaceStyle.arg(
-                    item.first == QStringLiteral("cgplayTopBarSurface")
-                        ? QStringLiteral("transparent") : item.second));
+                auto surfaceColor = item.second;
+                if (item.first == QStringLiteral("cgplayTopBarSurface")) surfaceColor = QStringLiteral("transparent");
+                if (item.first == QStringLiteral("cgplayTimelineSurface") && review::studio())
+                    surfaceColor = review::track().name();
+                surface->setStyleSheet(surfaceStyle.arg(item.first, surfaceColor));
             }
         }
         if (auto* playbackBar = _mainWindow->findChild<QWidget*>(QStringLiteral("cgplayPlaybackBarSurface"))) {
@@ -1665,71 +1672,12 @@ void Application::refreshAppearanceSettings()
                 }
             }
         }
-        if (auto* topBar = _mainWindow->findChild<QWidget*>(QStringLiteral("cgplayTopBarSurface"))) {
-            const QString menuButtonStyle = QStringLiteral(
-                "QPushButton{color:%1;background:transparent;border:none;padding:0 12px;font-family:'Microsoft YaHei UI','Segoe UI';font-size:13px;}"
-                "QPushButton:hover{color:%2;background:%3;} QPushButton:pressed{color:%4;}")
-                .arg(tokens.textSecondary.name(QColor::HexArgb), tokens.textPrimary.name(QColor::HexArgb),
-                     tokens.selection.name(QColor::HexArgb), tokens.accentNormal.name(QColor::HexArgb));
-            const QString windowButtonStyle = QStringLiteral(
-                "QPushButton{color:%1;background:transparent;border:none;border-radius:7px;}"
-                "QPushButton:hover{color:%2;background:%3;}")
-                .arg(tokens.textSecondary.name(QColor::HexArgb), tokens.textPrimary.name(QColor::HexArgb), tokens.selection.name(QColor::HexArgb));
-            for (auto* button : topBar->findChildren<QPushButton*>()) {
-                button->setStyleSheet(button->height() >= 50 ? menuButtonStyle : windowButtonStyle);
-            }
-            for (auto* label : topBar->findChildren<QLabel*>()) {
-                const bool logo = label->text().compare(QStringLiteral("CGPlay"), Qt::CaseInsensitive) == 0;
-                label->setStyleSheet(QStringLiteral("QLabel{color:%1;background:transparent;font-family:'Segoe UI';font-size:%2px;%3;}")
-                    .arg(tokens.textPrimary.name(QColor::HexArgb))
-                    .arg(logo ? 16 : 12)
-                    .arg(logo ? QStringLiteral("font-weight:700") : QString()));
-            }
-        }
-        if (auto* playlist = _mainWindow->findChild<QWidget*>(QStringLiteral("cgplayPlaylistSurface"))) {
-            prepareTransparentSurface(playlist);
-            playlist->setStyleSheet(QStringLiteral("QWidget#cgplayPlaylistSurface{background:%1;color:%2;}")
-                .arg(panelSurfaceCss, tokens.textPrimary.name(QColor::HexArgb)));
-            const QString editStyle = QStringLiteral(
-                "QLineEdit,QComboBox{background:%1;color:%2;border:1px solid %3;border-radius:6px;padding:5px 8px;}"
-                "QComboBox QAbstractItemView{background:%4;color:%2;border:1px solid %3;selection-background-color:%5;}")
-                .arg(tokens.surfaceTimeline.name(QColor::HexArgb), tokens.textPrimary.name(QColor::HexArgb),
-                     tokens.borderNormal.name(QColor::HexArgb), tokens.surfacePanel.name(QColor::HexArgb), tokens.selection.name(QColor::HexArgb));
-            for (auto* edit : playlist->findChildren<QLineEdit*>()) edit->setStyleSheet(editStyle);
-            for (auto* combo : playlist->findChildren<QComboBox*>()) combo->setStyleSheet(editStyle);
-            for (auto* label : playlist->findChildren<QLabel*>()) label->setStyleSheet(QStringLiteral("QLabel{color:%1;background:transparent;}").arg(tokens.textPrimary.name(QColor::HexArgb)));
-            for (auto* button : playlist->findChildren<QToolButton*>()) button->setStyleSheet(QStringLiteral(
-                "QToolButton{color:%1;background:%2;border:1px solid %3;border-radius:6px;} QToolButton:hover{background:%4;color:%5;} QToolButton:pressed{background:%6;color:%7;}")
-                .arg(tokens.textSecondary.name(QColor::HexArgb), tokens.surfaceToolbar.name(QColor::HexArgb), tokens.borderNormal.name(QColor::HexArgb),
-                     tokens.selection.name(QColor::HexArgb), tokens.textPrimary.name(QColor::HexArgb), tokens.accentPressed.name(QColor::HexArgb), tokens.textOnAccent.name(QColor::HexArgb)));
-        }
-        if (auto* review = _mainWindow->findChild<QWidget*>(QStringLiteral("ReviewPanel"))) {
-            prepareTransparentSurface(review);
-            review->setStyleSheet(QStringLiteral("QWidget#ReviewPanel{background:transparent;color:%1;}")
-                .arg(tokens.textPrimary.name(QColor::HexArgb)));
-            if (auto* tabs = review->findChild<QTabWidget*>()) {
-                tabs->setStyleSheet(QStringLiteral(
-                    "QTabWidget{background:transparent;color:%1;} QTabWidget::pane{border:none;background:transparent;} QTabBar{background:transparent;}"
-                    "QTabBar::tab{background:transparent;color:%1;padding:10px 11px 11px;border-bottom:2px solid transparent;}"
-                    "QTabBar::tab:selected,QTabBar::tab:hover{color:%2;border-bottom-color:%3;}")
-                    .arg(tokens.textSecondary.name(QColor::HexArgb), tokens.textPrimary.name(QColor::HexArgb), tokens.accentNormal.name(QColor::HexArgb)));
-                for (int index = 0; index < tabs->count(); ++index) {
-                    if (auto* page = tabs->widget(index)) {
-                        page->setAttribute(Qt::WA_StyledBackground, true);
-                        page->setStyleSheet(QStringLiteral("background:transparent;color:%1;")
-                            .arg(tokens.textPrimary.name(QColor::HexArgb)));
-                    }
-                }
-            }
-            const QString reviewEditStyle = QStringLiteral(
-                "QLineEdit,QComboBox{background:%1;color:%2;border:1px solid %3;border-radius:6px;padding:5px 8px;}"
-                "QComboBox QAbstractItemView{background:%4;color:%2;border:1px solid %3;selection-background-color:%5;}")
-                .arg(tokens.surfaceTimeline.name(QColor::HexArgb), tokens.textPrimary.name(QColor::HexArgb), tokens.borderNormal.name(QColor::HexArgb),
-                     tokens.surfacePanel.name(QColor::HexArgb), tokens.selection.name(QColor::HexArgb));
-            for (auto* edit : review->findChildren<QLineEdit*>()) edit->setStyleSheet(reviewEditStyle);
-            for (auto* combo : review->findChildren<QComboBox*>()) combo->setStyleSheet(reviewEditStyle);
-            for (auto* label : review->findChildren<QLabel*>()) label->setStyleSheet(QStringLiteral("QLabel{color:%1;background:transparent;}").arg(tokens.textPrimary.name(QColor::HexArgb)));
-        }
+        if (auto* topBar = _mainWindow->findChild<TopBar*>(QStringLiteral("cgplayTopBarSurface")))
+            topBar->applyReviewStyle();
+        if (auto* playlist = _mainWindow->findChild<PlaylistPanel*>(QStringLiteral("cgplayPlaylistSurface")))
+            playlist->applyReviewStyle();
+        if (auto* panel = _mainWindow->findChild<ReviewPanel*>(QStringLiteral("ReviewPanel")))
+            panel->applyReviewStyle();
         if (auto* timeline = _mainWindow->findChild<QWidget*>(QStringLiteral("cgplayTimelineSurface"))) {
             for (auto* label : timeline->findChildren<QLabel*>()) {
                 label->setStyleSheet(QStringLiteral("QLabel{color:%1;background:%2;border:1px solid %3;border-radius:6px;padding:2px 10px;font-size:12px;font-weight:700;}")
@@ -1741,6 +1689,8 @@ void Application::refreshAppearanceSettings()
         for (QWidget* candidate : allWidgets) {
             if (!candidate || candidate == _mainWindow.get()) continue;
             if (candidate->property("cgplay.surfaceRole").toString() != QStringLiteral("panel")) continue;
+            if (candidate->objectName() == QStringLiteral("cgplayPlaylistSurface") ||
+                candidate->objectName() == QStringLiteral("ReviewPanel")) continue;
             prepareTransparentSurface(candidate);
             candidate->setStyleSheet(QStringLiteral("background:%1;color:%2;")
                 .arg(panelSurfaceCss, tokens.textPrimary.name(QColor::HexArgb)));
@@ -1776,8 +1726,11 @@ void Application::refreshAppearanceSettings()
                 .arg(tokens.surfaceToolbar.name(QColor::HexArgb), tokens.textPrimary.name(QColor::HexArgb), tokens.selection.name(QColor::HexArgb), tokens.surfacePanel.name(QColor::HexArgb)));
         }
         if (_mainWindow->statusBar()) {
-            _mainWindow->statusBar()->setStyleSheet(QStringLiteral("QStatusBar{background:%1;color:%2;border-top:1px solid %3;} QStatusBar QLabel{color:%2;background:transparent;}")
-                .arg(timelineSurfaceCss, tokens.textSecondary.name(QColor::HexArgb), tokens.borderNormal.name(QColor::HexArgb)));
+            _mainWindow->statusBar()->setStyleSheet(QStringLiteral(
+                "QStatusBar{background:%1;color:%2;border-top:1px solid %3;}"
+                "QStatusBar::item{border:none;}QStatusBar QLabel{color:%2;background:transparent;}")
+                .arg(review::studio()?QStringLiteral("#13161a"):timelineSurfaceCss,
+                     review::secondary().name(),review::border().name()));
         }
     }
     for (QWidget* widget : allWidgets) {
@@ -1809,7 +1762,8 @@ void Application::refreshAppearanceSettings()
 #endif
         return _userSettings->value(key, fallback);
     };
-    const auto applyButtonStyle = [&buttonSetting, &tokens, buttonOpacity](QWidget* widget, const QString& commandId) {
+    auto* playbackBar = _mainWindow ? _mainWindow->findChild<PlaybackBar*>(QStringLiteral("cgplayPlaybackBarSurface")) : nullptr;
+    const auto applyButtonStyle = [&buttonSetting, &tokens, buttonOpacity, playbackBar](QWidget* widget, const QString& commandId) {
         if (!widget) return;
         const auto colorSetting = [&](const QString& field, const QColor& fallback) {
             const QColor value(buttonSetting(field, commandId).toString());
@@ -1823,8 +1777,10 @@ void Application::refreshAppearanceSettings()
         const auto boolSetting = [&](const QString& field, bool fallback) {
             return buttonSetting(field, commandId, fallback).toBool();
         };
-        const int localOpacity = intSetting(QStringLiteral("buttonOpacity"), buttonOpacity, 30, 100);
-        const QColor background = cgplay::composeSurface(colorSetting(QStringLiteral("buttonColor"), tokens.surfacePanel), tokens.surfaceToolbar, localOpacity);
+        const bool isPlay = playbackBar && widget == playbackBar->playBtn();
+        const int localOpacity = intSetting(QStringLiteral("buttonOpacity"), isPlay ? 100 : buttonOpacity, 30, 100);
+        const QColor base = colorSetting(QStringLiteral("buttonColor"), isPlay ? tokens.accentNormal : tokens.surfacePanel);
+        const QColor background = cgplay::composeSurface(base, tokens.surfaceToolbar, localOpacity);
         const QColor hover = colorSetting(QStringLiteral("buttonHover"), tokens.accentHover);
         const QColor pressed = colorSetting(QStringLiteral("buttonPressed"), tokens.accentPressed);
         const QColor disabled = colorSetting(QStringLiteral("buttonDisabled"), tokens.textDisabled);
@@ -1834,12 +1790,12 @@ void Application::refreshAppearanceSettings()
         const int borderOpacity = intSetting(QStringLiteral("buttonBorderOpacity"), border.alpha() * 100 / 255, 0, 100);
         QColor borderSurface = border;
         borderSurface.setAlpha(qRound(borderOpacity * 255.0 / 100.0));
-        const int radius = intSetting(QStringLiteral("buttonRadius"), 6, 0, 24);
-        const int iconSize = intSetting(QStringLiteral("buttonIconSize"), 18, 8, 64);
+        const int radius = intSetting(QStringLiteral("buttonRadius"), isPlay ? 24 : 6, 0, 24);
+        const int iconSize = intSetting(QStringLiteral("buttonIconSize"), isPlay ? 28 : 18, 8, 64);
         const int buttonWidth = intSetting(QStringLiteral("buttonWidth"), 0, 0, 240);
         const int buttonHeight = intSetting(QStringLiteral("buttonHeight"), 0, 0, 120);
         const bool showText = boolSetting(QStringLiteral("buttonShowText"), true);
-        const bool showIcon = boolSetting(QStringLiteral("buttonShowIcon"), true);
+        const bool showIcon = (isPlay && !showText) || boolSetting(QStringLiteral("buttonShowIcon"), true);
         const int shadowStrength = intSetting(QStringLiteral("buttonShadow"), 0, 0, 100);
         widget->setProperty("cgplay.buttonIconColor", icon.name(QColor::HexArgb));
         auto* abstractButton = qobject_cast<QAbstractButton*>(widget);
@@ -1867,11 +1823,9 @@ void Application::refreshAppearanceSettings()
         }
         if (auto* tool = qobject_cast<QToolButton*>(widget)) {
             tool->setIconSize(QSize(iconSize, iconSize));
-            if (!showIcon && !showText) {
+            if (!showIcon) {
                 tool->setToolButtonStyle(Qt::ToolButtonTextOnly);
-            } else if (!showIcon) {
-                tool->setToolButtonStyle(Qt::ToolButtonTextOnly);
-            } else if (!showText) {
+            } else if (isPlay || !showText) {
                 tool->setToolButtonStyle(Qt::ToolButtonIconOnly);
             } else {
                 tool->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
@@ -1906,6 +1860,10 @@ void Application::refreshAppearanceSettings()
             .arg(background.name(QColor::HexArgb), text.name(QColor::HexArgb), borderSurface.name(QColor::HexArgb)).arg(radius)
             .arg(hover.name(QColor::HexArgb), pressed.name(QColor::HexArgb), tokens.textOnAccent.name(QColor::HexArgb), disabled.name(QColor::HexArgb), disabled.name(QColor::HexArgb)));
         widget->setProperty("cgplay.customStyleApplied", true);
+        if (isPlay) {
+            playbackBar->setPlayButtonColors(background, hover, pressed, showIcon ? icon : text);
+            return;
+        }
         if (showIcon && icon.isValid() && !widget->property("cgplay.preserveStateIcon").toBool()) {
             if (auto* button = qobject_cast<QAbstractButton*>(widget)) {
                 const QSize size = button->iconSize().isValid() ? button->iconSize() : QSize(iconSize, iconSize);
@@ -1952,7 +1910,10 @@ void Application::refreshAppearanceSettings()
         }
         widget->setProperty("cgplay.customStyleApplied", false);
     }
-    applyNamedButtonStyle(QStringLiteral("PlaybackBarPlayToggle"), QStringLiteral("playback.toggle"));
+    if (playbackBar) playbackBar->applyReviewStyle();
+    // The primary transport keeps its accent unless playback.toggle has an
+    // explicit override. The command-ID pass below applies those overrides.
+    if (mode == cgplay::ThemeMode::Custom) {
     applyNamedButtonStyle(QStringLiteral("PlaybackBarPreviousFrame"), QStringLiteral("playback.previousFrame"));
     applyNamedButtonStyle(QStringLiteral("PlaybackBarNextFrame"), QStringLiteral("playback.nextFrame"));
     applyNamedButtonStyle(QStringLiteral("PlaybackBarTranslationToggle"), QStringLiteral("translation.toggle"));
@@ -1960,6 +1921,7 @@ void Application::refreshAppearanceSettings()
     applyNamedButtonStyle(QStringLiteral("PlaybackBarSpeed"), QStringLiteral("playback.setSpeed"));
     applyNamedButtonStyle(QStringLiteral("PlaybackBarLoop"), QStringLiteral("playback.loop"));
     applyNamedButtonStyle(QStringLiteral("PlaybackBarMute"), QStringLiteral("audio.openVolume"));
+    }
     for (QWidget* widget : allWidgets) {
         if (!widget || !widget->property("cgplay.customButton").toBool()) continue;
         const QString commandId = widget->property("commandId").toString().trimmed();

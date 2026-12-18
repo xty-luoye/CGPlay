@@ -26,6 +26,13 @@
 #include "playlist/PlaylistPanel.h"
 #include "NavigationRail.h"
 #include "PlaybackBar.h"
+#include "timeline/TimelineWidget.h"
+#include "TopBar.h"
+#include <QTimer>
+#include <QLineEdit>
+#include <QToolButton>
+#include <QTabWidget>
+#include <cmath>
 #include "SecondaryWindow.h"
 #include "services/ai/SubtitleGenerationService.h"
 #include "services/ai/TranslationGuardSkills.h"
@@ -2903,6 +2910,131 @@ QJsonObject MainWindow::runPhase14StressChecks(
 
 void MainWindow::prepareCaptureDemoState(const QString& preferredMedia)
 {
+    // Media probing may be asynchronous. Seed the review only after the
+    // document has switched and the real media's timebase is available.
+    if (qEnvironmentVariableIsSet("CGPLAY_REVIEW_CAPTURE") && !preferredMedia.isEmpty()) {
+        const QFileInfo file(preferredMedia);
+        if (!file.isFile() || !_annoMgr || !_p->playbackCtrl || !_p->playlist) return;
+        const QString path = file.absoluteFilePath();
+        auto* ready = new QTimer(this);
+        ready->setInterval(30);
+        connect(ready, &QTimer::timeout, this, [this, ready, path] {
+            if (!_p->playbackCtrl->isValid() || _p->currentPath != path ||
+                _p->playbackCtrl->totalFrames() < 1 || _p->playbackCtrl->fps() <= 0.) return;
+            ready->stop();
+            ready->deleteLater();
+            auto* playback = _p->playbackCtrl.get();
+            playback->pause();
+            auto* model = _p->playlist->model();
+            const QDir fixture = QFileInfo(path).dir();
+            for (const auto& name : fixture.entryList({QStringLiteral("SH*_v*.mp4")}, QDir::Files, QDir::Name)) {
+                const QString clip = fixture.absoluteFilePath(name);
+                bool exists = false;
+                for (int i = 0; i < model->shotCount(); ++i)
+                    exists |= model->shotAt(i).path == clip;
+                if (!exists) model->addPath(clip);
+            }
+            model->sort(true);
+            const QColor colors[] = {QColor("#2ecc71"), QColor("#3498db"), QColor("#2ecc71"), QColor("#f1c40f")};
+            for (int i = 0; i < model->shotCount(); ++i) {
+                model->setStatusColor(i, colors[qMin(i,3)]);
+                if (model->shotAt(i).path == path) model->setCurrentIndex(i);
+            }
+            QVector<AnnotationItem> items;
+            auto add = [&](int frame, const QString& author, const QString& comment, QRectF bounds) {
+                AnnotationItem item;
+                item.frame = qMin(frame, playback->totalFrames()-1);
+                item.color = QColor("#ff9849");
+                item.type = AnnotationType::FreeDraw;
+                item.status = items.isEmpty() ? ReviewStatus::Resolved : ReviewStatus::Open;
+                item.author = author;
+                item.comment = comment;
+                const qreal w = qMax(1, _p->viewer->mediaW()), h = qMax(1, _p->viewer->mediaH());
+                // A hand-drawn ellipse in source coordinates. The Circle
+                // annotation itself stores a centre and a radius, not a box.
+                for (int i=0;i<=96;++i) {
+                    const double a=i*6.283185307179586/96.-0.48;
+                    const double x=bounds.width()*w*.5*std::cos(a);
+                    const double y=bounds.height()*h*.5*std::sin(a);
+                    item.points.append({bounds.center().x()*w + x*.972 + y*.235,
+                                        bounds.center().y()*h - x*.235 + y*.972});
+                }
+                items.append(item);
+            };
+            add(43, QStringLiteral("陈屿"), QStringLiteral("保留头盔边缘的轮廓光。"), {0.214,0.315,0.095,0.147});
+            add(108, QStringLiteral("林夏"), QStringLiteral("减淡谷底的雾，露出远处山脊。"), {0.598,0.587,0.206,0.135});
+            add(194, QStringLiteral("周宁"), QStringLiteral("检查左侧山体的暗部细节。"), {0.043,0.598,0.156,0.174});
+            _annoMgr->fromList(items);
+            playback->pause();
+            playback->seekToFrame(items[1].frame);
+            _annoMgr->selectAnnotation(items[1].id);
+            _annoMgr->setTool(AnnotationToolbar::Circle);
+            _annoMgr->setToolColor(items[1].color);
+            if (_p->annoToolbar) _p->annoToolbar->setTool(AnnotationToolbar::Circle);
+            if (_p->reviewPanel) {
+                _p->reviewPanel->refresh(items, items[1].frame, playback->fps());
+                _p->reviewPanel->selectById(items[1].id);
+            }
+            const auto mode = qEnvironmentVariable("CGPLAY_REVIEW_CAPTURE");
+            if (mode==QStringLiteral("focus")) _p->topBar->focusButton()->click();
+            if (mode==QStringLiteral("metadata") && _p->reviewPanel) _p->reviewPanel->setCurrentTab(1);
+            if (mode==QStringLiteral("hidden")) {
+                if (auto* eye=findChild<QToolButton*>("ViewerReviewVisibility")) eye->click();
+            }
+            const auto marks=review::index(items);
+            QTimer::singleShot(850,this,[this,marks] {
+                auto geometry=[this](QWidget* w) {
+                    QJsonObject row;
+                    if (!w) return row;
+                    const auto p=w->mapTo(this,QPoint());
+                    row["x"]=p.x(); row["y"]=p.y(); row["w"]=w->width(); row["h"]=w->height();
+                    row["visible"]=w->isVisibleTo(this);
+                    if (auto* l=qobject_cast<QLabel*>(w)) row["text"]=l->text();
+                    if (auto* b=qobject_cast<QAbstractButton*>(w)) row["text"]=b->text();
+                    if (auto* e=qobject_cast<QLineEdit*>(w)) row["text"]=e->text();
+                    return row;
+                };
+                QJsonObject data;
+                data["width"]=width(); data["height"]=height(); data["scale"]=devicePixelRatioF();
+                data["frame"]=_p->playbackCtrl->currentFrame();
+                data["total"]=_p->playbackCtrl->totalFrames();
+                data["fps"]=_p->playbackCtrl->fps();
+                data["background"]=qApp->property("cgplay.automationBackground").toBool();
+                data["left"]=geometry(_p->playlist);
+                data["right"]=geometry(_p->reviewPanel);
+                if (auto* cards=findChild<QWidget*>("ReviewCards"))
+                    data["cardViewport"]=geometry(cards->parentWidget());
+                data["video"]=geometry(_p->viewer->viewport());
+                data["timeline"]=geometry(_p->timeline);
+                data["transport"]=geometry(_p->playbackBar);
+                QJsonArray positions;
+                for (const auto& mark:marks) positions.append(_p->timeline->reviewPosition(mark.id));
+                data["markers"]=positions;
+                for (const char* key:{"WorkspaceFocus","ViewerFilename","ViewerFormat","ViewerZoomMenu",
+                        "ViewerReviewVisibility","ViewerReviewCompare","ViewerDisplayStrip","ViewerExposure",
+                        "ViewerColorSpace","ReviewClosePanel","ReviewComposer","ReviewSend","ReviewPalette",
+                        "ReviewOverlay","ReviewFilmstrip","TimelineProgressDisplay","PlaybackBarTimeDisplay",
+                        "PlaybackBarPlayToggle","ReviewDiagnostics","ReviewSourceFps","ReviewResolution","ReviewCodec",
+                        "ReviewCache","ReviewMediaDetails","ReviewAnnotationDetails","PlaylistSearch","PlaylistSort"})
+                    data[QString::fromLatin1(key)]=geometry(findChild<QWidget*>(QString::fromLatin1(key)));
+                QJsonArray cards;
+                for (auto* label:findChildren<QLabel*>("annotationTimecode")) {
+                    auto* card=label->parentWidget();
+                    if (!card || card->isHidden()) continue;
+                    auto stats=geometry(card);
+                    stats["timecode"]=label->text();
+                    stats["ordinal"]=card->property("ordinal").toInt();
+                    stats["selected"]=card->property("selected").toBool();
+                    cards.append(stats);
+                }
+                data["cards"]=cards;
+                qInfo().noquote()<<"[ReviewGeometry]"<<QJsonDocument(data).toJson(QJsonDocument::Compact);
+            });
+        });
+        ready->start();
+        openFile(path);
+        return;
+    }
     QStringList mediaPaths;
     if (!preferredMedia.isEmpty() && QFileInfo::exists(preferredMedia)) {
         mediaPaths << QFileInfo(preferredMedia).absoluteFilePath();

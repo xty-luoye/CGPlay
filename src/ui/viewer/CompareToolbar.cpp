@@ -30,6 +30,13 @@ constexpr int kWipeRotationChange = 1 << 1;
 constexpr int kOverlayChange = 1 << 2;
 constexpr int kSliderUpdateIntervalMs = 16;
 
+QString compareSettingsName()
+{
+    if (!qApp || !qApp->property("cgplay.automationBackground").toBool()) return QStringLiteral("CGPlay");
+    const auto name = QCoreApplication::applicationName();
+    return name.startsWith(QStringLiteral("CGPlayAutomation_")) ? name : QStringLiteral("CGPlayAutomation_Compare");
+}
+
 QColor themeColor(const char* property, const QColor& fallback)
 {
     const QColor value(qApp ? qApp->property(property).toString() : QString());
@@ -165,7 +172,7 @@ void CompareToolbar::setAutoClearB(bool on)
         _p->chkAutoClearB->setChecked(on);
         _p->chkAutoClearB->blockSignals(false);
     }
-    QSettings s("CGPlay", "CGPlay");
+    QSettings s("CGPlay", compareSettingsName());
     s.setValue("compare/autoClearB", on);
     Q_EMIT autoClearBToggled(on);
 }
@@ -297,13 +304,13 @@ void CompareToolbar::_buildUI()
     updateCommandPresentationState(_p->chkAutoClearB, QStringLiteral("自动清除 B"),
         QStringLiteral("载入新的 A 镜头时自动清除 B"));
     {
-        QSettings s("CGPlay", "CGPlay");
+        QSettings s("CGPlay", compareSettingsName());
         _p->autoClearB = s.value("compare/autoClearB", true).toBool();
     }
     _p->chkAutoClearB->setChecked(_p->autoClearB);
     connect(_p->chkAutoClearB, &QCheckBox::toggled, this, [this](bool checked) {
         _p->autoClearB = checked;
-        QSettings s("CGPlay", "CGPlay");
+        QSettings s("CGPlay", compareSettingsName());
         s.setValue("compare/autoClearB", checked);
         Q_EMIT autoClearBToggled(checked);
     });

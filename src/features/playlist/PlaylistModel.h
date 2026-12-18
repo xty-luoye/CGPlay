@@ -13,6 +13,7 @@
 #include "ocio/OcioManager.h"
 #include <vector>
 #include <memory>
+#include <functional>
 
 namespace cgplay {
 
@@ -110,6 +111,7 @@ public:
 
     // ── v1.4 Session 序列化 ────────────────────────────────────────────
     QJsonObject toJson() const;
+    std::function<QJsonObject()> jsonSnapshot() const;
     static bool validJson(const QJsonObject& root);
     void        fromJson(const QJsonObject& obj);
     int         shotCount() const { return static_cast<int>(_shots.size()); }

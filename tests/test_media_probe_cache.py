@@ -5,11 +5,15 @@ import json
 import os
 import subprocess
 import unittest
+if __package__:
+    from .native_probe_runtime import deploy_runtime
+else:
+    from native_probe_runtime import deploy_runtime
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT
-ART = ROOT / "tests/artifacts/player_speed_settings_20260912/media_probe"
-QT = Path("C:/QtClean/6.5.3/msvc2019_64")
+ART = Path(os.environ.get("CGPLAY_PROBE_TEST_ARTIFACT", ROOT / "tests/artifacts/player_speed_settings_20260912/media_probe"))
+QT = Path(os.environ.get("CGPLAY_TEST_QT_ROOT", "C:/QtClean/6.5.3/msvc2019_64"))
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 BASELINE = False
 
@@ -23,7 +27,7 @@ int main(int argc, char** argv) {
  QFile count(qEnvironmentVariable("TEST_PROBE_COUNT")); count.open(QIODevice::Append); count.write("1\n"); count.close();
  QFile file(app.arguments().last()); file.open(QIODevice::ReadOnly); const auto data=file.readAll();
  if(data.startsWith('S')) QThread::msleep(200);
- if(data.startsWith('!')) return 2;
+ if(data.startsWith('!') || data=="S!") return 2;
  if(data.startsWith('M')) {
   puts(R"({"streams":[{"codec_type":"audio"},{"codec_type":"video","width":320,"height":180,"avg_frame_rate":"24/1"},{"codec_type":"video","width":640,"height":360,"avg_frame_rate":"30/1","nb_frames":"120","disposition":{"default":1}},{"codec_type":"subtitle"}]})");
   return 0;
@@ -44,6 +48,7 @@ RUNNER = r'''
 #include <QJsonObject>
 #include <QThread>
 #include <future>
+#include <limits>
 #include <vector>
 #include <cstdio>
 #ifdef Q_OS_WIN
@@ -99,7 +104,8 @@ static bool run(const QString& scenario, bool baseline) {
   const auto a=MediaProbe::probe(path,30);const auto b=MediaProbe::probe(path);const auto c=MediaProbe::probe(path,60);
   CHECK(a.fps==30&&b.fps==24&&c.fps==60&&b.audioStreamCount==1&&b.subtitleStreamCount==1);CHECK(calls()==1);
  }else if(scenario=="failure"){
-  write(path,"!");CHECK(!MediaProbe::probe(path).hasRealDimensions);CHECK(!MediaProbe::probe(path).hasRealDimensions);CHECK(calls()==2);
+  write(path,"!");const auto failed=MediaProbe::probe(path);CHECK(!failed.hasRealDimensions&&!failed.error.isEmpty());
+  CHECK(!MediaProbe::probe(path).error.isEmpty());CHECK(calls()==2);
   write(path,"AA");CHECK(MediaProbe::probe(path).width==320);CHECK(calls()==3);
  }else if(scenario=="cancel"){
   JobContext canceled;canceled.cancel();CHECK(!MediaProbe::probe(path,0,&canceled).error.isEmpty());CHECK(calls()==0);
@@ -111,7 +117,41 @@ static bool run(const QString& scenario, bool baseline) {
  }else if(scenario=="concurrent"){
   std::vector<std::future<MediaInfo>> tasks;for(int i=0;i<8;++i)tasks.push_back(std::async(std::launch::async,[&]{return MediaProbe::probe(path);}));
   for(auto& task:tasks){const auto info=task.get();CHECK(info.error.isEmpty()&&info.width==320);}
-  const int before=calls();CHECK(MediaProbe::probe(path).width==320);CHECK(calls()==before);CHECK(before>=1&&before<=8);
+  const int before=calls();CHECK(MediaProbe::probe(path).width==320);CHECK(calls()==before);CHECK(before==1);
+ }else if(scenario=="concurrent-failure"){
+  write(path,"S!");
+  std::vector<std::future<MediaInfo>> tasks;
+  for(int i=0;i<8;++i)tasks.push_back(std::async(std::launch::async,[&]{return MediaProbe::probe(path);}));
+  for(auto& task:tasks)CHECK(!task.get().error.isEmpty());
+  report["failedBurstCalls"]=calls();
+  CHECK(calls()==1);
+  CHECK(!MediaProbe::probe(path).error.isEmpty()&&calls()==2);
+  write(path,"A");CHECK(MediaProbe::probe(path).width==320&&calls()==3);
+ }else if(scenario=="coalesced-cancel"){
+  write(path,"S");
+  auto owner=std::async(std::launch::async,[&]{return MediaProbe::probe(path,30);});
+  QElapsedTimer started;started.start();while(!calls()&&started.elapsed()<2000)QThread::msleep(2);
+  CHECK(calls()==1);
+  JobContext waiter(10);const auto canceled=MediaProbe::probe(path,60,&waiter);
+  CHECK(!canceled.error.isEmpty()&&waiter.hasTimedOut());
+  auto other=std::async(std::launch::async,[&]{return MediaProbe::probe(path,48);});
+  CHECK(owner.get().fps==30&&other.get().fps==48);
+  CHECK(MediaProbe::probe(path).fps==24&&calls()==1);
+ }else if(scenario=="retry-after-owner-cancel"){
+  write(path,"S");JobContext request;
+  auto owner=std::async(std::launch::async,[&]{return MediaProbe::probe(path,30,&request);});
+  QElapsedTimer started;started.start();while(!calls()&&started.elapsed()<2000)QThread::msleep(2);
+  CHECK(calls()==1);
+  auto waiting=std::async(std::launch::async,[&]{return MediaProbe::probe(path);});
+  QThread::msleep(25);request.cancel();
+  CHECK(!owner.get().error.isEmpty()&&waiting.get().width==320);
+  CHECK(calls()==2);
+ }else if(scenario=="finite"){
+  CHECK(MediaProbe::parseFpsRatio("inf")==0.0&&MediaProbe::parseFpsRatio("inf/30")==0.0);
+  CHECK(MediaProbe::parseFpsRatio("1e307/1e-300")==0.0&&MediaProbe::parseFpsRatio("30000/1001")>29.96);
+  CHECK(MediaProbe::probe(path,std::numeric_limits<double>::infinity()).fps==24.0);
+  CHECK(QDir().mkpath("folder.mp4"));const auto folder=MediaProbe::probe("folder.mp4");
+  CHECK(!folder.exists&&!folder.error.isEmpty()&&calls()==1);
  }else if(scenario=="bounded"){
   for(int i=0;i<140;++i){const auto p=QString("clip%1.mp4").arg(i);write(p,"A");CHECK(MediaProbe::probe(p).width==320);}
   CHECK(calls()==140);CHECK(MediaProbe::probe("clip0.mp4").width==320);CHECK(calls()==141);
@@ -169,6 +209,7 @@ class MediaProbeCacheTests(unittest.TestCase):
                 raise AssertionError(result.stdout[-5000:] + result.stderr[-1500:])
         cls.runner = build / "Release/probe_runner.exe"
         cls.probe = build / "Release/probe_fixture.exe"
+        deploy_runtime(cls.runner, QT)
 
     def scenario(self, name):
         if BASELINE and name not in ("repeat", "real"):
@@ -182,12 +223,14 @@ class MediaProbeCacheTests(unittest.TestCase):
         env = os.environ.copy()
         env["PATH"] = str(QT / "bin") + os.pathsep + env.get("PATH", "")
         env["QT_QPA_PLATFORM"] = "offscreen"
-        env["TEST_FFPROBE"] = str(ROOT / "build_win_full/runtime/ffmpeg/ffprobe.exe") if name == "real" else str(self.probe)
+        env["QT_PLUGIN_PATH"] = str(QT / "plugins")
+        env["TEST_FFPROBE"] = os.environ.get("CGPLAY_TEST_FFPROBE", str(ROOT / "build_win_full/runtime/ffmpeg/ffprobe.exe")) if name == "real" else str(self.probe)
         env["TEST_PROBE_COUNT"] = str(cwd / "probe.count")
         env["TEST_REAL_MEDIA"] = str(ROOT / "tests/media/1080p_h264.mp4")
         command = [str(self.runner), name] + (["baseline"] if BASELINE else [])
         result = subprocess.run(command, cwd=cwd, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", creationflags=NO_WINDOW, timeout=30)
         (cwd / "run.log").write_text(result.stdout + result.stderr, encoding="utf-8")
+        self.assertTrue(result.stdout.strip(), f"Native probe exit {result.returncode}: {result.stderr}")
         data = json.loads(result.stdout.strip().splitlines()[-1])
         (cwd / "result.json").write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
         self.assertEqual(0, result.returncode, data)
@@ -205,6 +248,10 @@ class MediaProbeCacheTests(unittest.TestCase):
     def test_failed_probe_retry(self): self.scenario("failure")
     def test_cancellation(self): self.scenario("cancel")
     def test_concurrent_readers(self): self.scenario("concurrent")
+    def test_concurrent_failure_is_shared_but_not_cached(self): self.scenario("concurrent-failure")
+    def test_waiter_cancel_does_not_cancel_shared_probe(self): self.scenario("coalesced-cancel")
+    def test_owner_cancel_releases_waiters(self): self.scenario("retry-after-owner-cancel")
+    def test_nonfinite_rates_and_directories(self): self.scenario("finite")
     def test_capacity(self): self.scenario("bounded")
     def test_stills_not_cached(self): self.scenario("still")
     def test_replaced_during_probe(self): self.scenario("replaced-during-probe")

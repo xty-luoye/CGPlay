@@ -7,7 +7,7 @@
 #include <QColor>
 #include <QVector>
 
-class QGridLayout;
+class QToolButton;
 
 namespace cgplay {
 
@@ -29,6 +29,7 @@ public:
 
     Tool currentTool() const { return _currentTool; }
     QColor currentColor() const { return _currentColor; }
+    void applyReviewStyle();
 
 public Q_SLOTS:
     void setTool(Tool tool);
@@ -49,12 +50,9 @@ private:
     void _updateColorIndicator();
 
     QVector<QPushButton*> _buttons;
-    QVector<QPushButton*> _colors;
-    QGridLayout* _toolGrid = nullptr;
-    QGridLayout* _colorGrid = nullptr;
-    QLabel* _colorIndicator = nullptr;
+    QToolButton* _palette = nullptr;
     Tool    _currentTool = Select;
-    QColor  _currentColor = QColor(255, 0, 0);
+    QColor  _currentColor = QColor(255, 152, 73);
 
     static const QVector<QColor> kColorPresets;
 };

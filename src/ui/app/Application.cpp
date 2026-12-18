@@ -1,4 +1,5 @@
 #include "ApplicationInternal.h"
+#include "common/theme/ReviewStyle.h"
 #include <QActionGroup>
 #include <QThreadPool>
 #include "common/MediaOutputGuard.h"
@@ -7,10 +8,24 @@
 #include "common/jobs/JobSystem.h"
 #include "services/recording/RecordingService.h"
 #include <cstdio>
+#include <utility>
 
 namespace cgplay {
 
 namespace {
+// A highlighted comment is not necessarily the annotation selected for editing.
+// A paused native seek is visible via currentFrame() before Qt publishes it.
+bool releaseOffFrameSelection(AnnotationManager* manager, int frame)
+{
+    if (!manager) return false;
+    const auto selected = manager->selectedAnnotationId();
+    if (selected.isEmpty()) return false;
+    const auto* note = std::as_const(*manager).get(selected);
+    if (note && note->frame == frame) return false;
+    manager->selectAnnotation({});
+    return true;
+}
+
 template<typename T>
 void sortContributions(QVector<T>& items)
 {
@@ -216,7 +231,17 @@ MainWindow::MainWindow(std::shared_ptr<AnnotationManager> annoMgr,
     } else {
         _p->sessionMgr = sessionService;
     }
-    _p->sessionMgr->enableAutoSave();
+    if (auto* session = dynamic_cast<SessionManager*>(_p->sessionMgr)) {
+        // Restore commits the project path after its active media has opened.
+        // Save As must also refresh the title without reopening the shot.
+        auto documentChanged = [this](const QString& path) {
+            _p->topBar->setDocumentPaths(_p->currentPath, path);
+        };
+        connect(session, &SessionManager::sessionLoaded, this, documentChanged);
+        connect(session, &SessionManager::sessionSaved, this, documentChanged);
+    }
+    if (!qApp->property("cgplay.automationBackground").toBool() &&
+        !qApp->property("cgplay.benchmarkMode").toBool()) _p->sessionMgr->enableAutoSave();
     if (!qApp->property("cgplay.workerDrainInstalled").toBool()) {
         qApp->setProperty("cgplay.workerDrainInstalled", true);
         // Probe and subtitle workers may still resolve application-relative
@@ -264,8 +289,8 @@ MainWindow::MainWindow(std::shared_ptr<AnnotationManager> annoMgr,
     }
     _scheduleBackgroundUpdateCheck();
 
-    if (!qApp->property("cgplay.benchmarkMode").toBool() &&
-        _p->sessionMgr->hasRecoverySession()) {
+    if (!qApp->property("cgplay.automationBackground").toBool() &&
+        !qApp->property("cgplay.benchmarkMode").toBool() && _p->sessionMgr->hasRecoverySession()) {
         auto* prompt = createRecoverySessionPromptBox(this);
         const auto result = static_cast<QMessageBox::StandardButton>(prompt->exec());
         prompt->deleteLater();
@@ -328,9 +353,6 @@ bool MainWindow::rebuildViewerForRuntime()
         }
     });
     connect(_p->viewer, &ViewerWidget::droppedFile, this, [this](const QString& p) {
-        _p->compareBar->setShotALabel(QFileInfo(p).completeBaseName());
-        _p->compareBar->setShotBLabel(QStringLiteral("--"));
-        _p->compareBar->setCompareMode(0);
         openFile(p);
     });
     connect(_p->viewer, &ViewerWidget::compareRequested, this, [this] {
@@ -441,16 +463,24 @@ void MainWindow::_setupUI()
     contentHost->setAttribute(Qt::WA_StyledBackground, true);
     contentHost->setStyleSheet("background: transparent;");
     auto* contentLayout = new QVBoxLayout(contentHost);
-    contentLayout->setContentsMargins(16, 0, 16, 8);
+    contentLayout->setContentsMargins(0, 0, 0, 0);
     contentLayout->setSpacing(0);
 
-    _p->horzSplitter = new QSplitter(Qt::Horizontal, contentHost);
+    // Fullscreen reparents only the last two rows of the vertical splitter.
+    // Keeping the entire three-pane workspace in row zero makes the transport
+    // span the window without moving the GL viewport across native windows.
+    auto* centerSplitter = _p->centerSplitter = new QSplitter(Qt::Vertical, contentHost);
+    centerSplitter->setObjectName(QStringLiteral("cgplayCenterSplitter"));
+    centerSplitter->setChildrenCollapsible(false);
+    centerSplitter->setHandleWidth(1);
+    centerSplitter->setStyleSheet("QSplitter::handle{background:palette(mid);border:none;}");
+    _p->horzSplitter = new QSplitter(Qt::Horizontal, centerSplitter);
     _p->horzSplitter->setObjectName(QStringLiteral("cgplayMainSplitter"));
-    _p->horzSplitter->setHandleWidth(8);
+    _p->horzSplitter->setHandleWidth(1);
     _p->horzSplitter->setChildrenCollapsible(true);
     _p->horzSplitter->setOpaqueResize(true);
     _p->horzSplitter->setStyleSheet(
-        "QSplitter::handle{background:transparent;border:none;margin:0;padding:0;}"
+        "QSplitter::handle{background:palette(mid);border:none;margin:0;padding:0;}"
         "QSplitter::handle:hover{background:rgba(255,138,61,0.22);border:none;}");
 
     _p->navRail = new NavigationRail(_p->horzSplitter);
@@ -465,17 +495,9 @@ void MainWindow::_setupUI()
     _p->playlist->setMaximumWidth(520);
     _p->playlist->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Expanding);
 
-    _p->centerSplitter = new QSplitter(Qt::Vertical, _p->horzSplitter);
-    _p->centerSplitter->setObjectName(QStringLiteral("cgplayCenterSplitter"));
-    auto* centerSplitter = _p->centerSplitter;
-    centerSplitter->setHandleWidth(1);
-    centerSplitter->setChildrenCollapsible(false);
-    centerSplitter->setOpaqueResize(true);
-    centerSplitter->setStyleSheet(
-        "QSplitter::handle{background:rgba(255,255,255,0.03);}"
-        "QSplitter::handle:hover{background:rgba(255,140,50,0.22);}");
-
-    auto* viewerShell = new QWidget(centerSplitter);
+    auto* viewerShell = new QWidget(_p->horzSplitter);
+    viewerShell->setMinimumWidth(260);
+    viewerShell->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Expanding);
     viewerShell->setObjectName(QStringLiteral("cgplayViewerShell"));
     viewerShell->setAttribute(Qt::WA_StyledBackground, true);
     viewerShell->setProperty("cgplay.surfaceRole", QStringLiteral("viewer"));
@@ -501,6 +523,36 @@ void MainWindow::_setupUI()
         _p->timeline->setPreviewTransformSettings(_p->ocioManager->previewTransformSettings());
     }
     _p->playbackBar = new PlaybackBar(_p->playbackCtrl, centerSplitter);
+    _p->playbackBar->setProgressButton(_p->timeline->detachProgressButton());
+    connect(_p->playbackBar, &PlaybackBar::fullscreenRequested, this, [this] {
+        _executeCommandId(QStringLiteral("view.fullscreen"));
+    });
+    connect(_p->timeline, &TimelineWidget::reviewRequested, this, [this](const QString& id, int frame) {
+        auto* service = resolveAnnotationService(_p->annotationService, _annoMgr.get());
+        if (!service || !_p->playbackCtrl->isValid() ||
+            frame < 0 || frame >= _p->playbackCtrl->totalFrames()) return;
+        _p->playbackCtrl->pause();
+        _p->playbackCtrl->seekToFrame(frame);
+        service->selectAnnotation(id);
+        if (_p->reviewPanel) _p->reviewPanel->selectById(id);
+    });
+    if (_annoMgr) {
+        connect(_annoMgr.get(), &AnnotationManager::selectionChanged, _p->timeline,
+                &TimelineWidget::setActiveReview);
+        connect(_annoMgr.get(), &AnnotationManager::dataChanged, this, [this] {
+            const auto items = _annoMgr->all();
+            _p->timeline->setReviewMarkers(review::index(items));
+            _p->timeline->setActiveReview(_annoMgr->selectedAnnotationId());
+            if (_p->reviewPanel && !_p->reviewPanel->property("cgplay.annotationActionsBound").toBool()) {
+                _p->reviewPanel->refresh(items, _p->playbackCtrl->currentFrame(), _p->playbackCtrl->fps());
+                _p->reviewPanel->selectById(_annoMgr->selectedAnnotationId());
+            }
+        });
+        connect(_annoMgr.get(), &AnnotationManager::selectionChanged, this, [this](const QString& id) {
+            if (_p->reviewPanel && !_p->reviewPanel->property("cgplay.annotationActionsBound").toBool())
+                _p->reviewPanel->selectById(id);
+        });
+    }
     _p->playbackBar->setObjectName(QStringLiteral("cgplayPlaybackBarSurface"));
     _p->playbackBar->setProperty("cgplay.surfaceRole", QStringLiteral("toolbar"));
     if (_p->userSettings) {
@@ -564,11 +616,11 @@ void MainWindow::_setupUI()
     centerSplitter->setStretchFactor(0, 1);
     centerSplitter->setStretchFactor(1, 0);
     centerSplitter->setStretchFactor(2, 0);
-    centerSplitter->setSizes({900, 110, 54});
+    centerSplitter->setSizes({900, 132, 70});
 
     _p->horzSplitter->addWidget(_p->navRail);
     _p->horzSplitter->addWidget(_p->playlist);
-    _p->horzSplitter->addWidget(centerSplitter);
+    _p->horzSplitter->addWidget(viewerShell);
 
     _applyPanelContributions();
     if (_p->reviewPanel && _p->horzSplitter->indexOf(_p->reviewPanel) < 0) {
@@ -590,7 +642,7 @@ void MainWindow::_setupUI()
     _p->horzSplitter->setStretchFactor(2, 1);
     if (_p->reviewPanel) {
         _p->horzSplitter->setStretchFactor(3, 0);
-        _p->horzSplitter->setSizes({0, 320, 1200, 320});
+        _p->horzSplitter->setSizes({0, 321, 1224, 373});
     } else {
         _p->horzSplitter->setSizes({0, 320, 1520});
     }
@@ -601,15 +653,20 @@ void MainWindow::_setupUI()
         if (_p->sidePanelLayoutApplying || !_p->horzSplitter) return;
         const QList<int> sizes = _p->horzSplitter->sizes();
         if (sizes.size() < 3) return;
+        _p->sideWidthsCustom = true;
+        if (_p->topBar->focusButton()->isChecked())
+            _p->topBar->focusButton()->setChecked(false);
         if (sizes[1] > 0) _p->lastLeftPanelWidth = qBound(1, sizes[1], 520);
         const bool leftVisible = sizes[1] > 0;
         const bool leftVisibilityChanged = _p->leftVisible != leftVisible;
         _p->leftVisible = leftVisible;
+        _p->topBar->leftButton()->setChecked(leftVisible);
         if (_p->reviewPanel && sizes.size() > 3) {
             if (sizes.constLast() > 0) _p->lastRightPanelWidth = qBound(1, sizes.constLast(), 520);
             const bool rightVisible = sizes.constLast() > 0;
             const bool rightVisibilityChanged = _p->rightVisible != rightVisible;
             _p->rightVisible = rightVisible;
+            _p->topBar->rightButton()->setChecked(rightVisible);
             if (_p->rightPanelAction && rightVisibilityChanged) {
                 const QSignalBlocker blocker(_p->rightPanelAction);
                 _p->rightPanelAction->setChecked(_p->rightVisible);
@@ -621,7 +678,7 @@ void MainWindow::_setupUI()
         }
     });
 
-    contentLayout->addWidget(_p->horzSplitter, 1);
+    contentLayout->addWidget(centerSplitter, 1);
     mainVLayout->addWidget(contentHost, 1);
 
     _applyToolbarContributions();
@@ -791,18 +848,22 @@ void MainWindow::_setupMenuBar()
     fileMenu->addAction(QStringLiteral("新建会话"), this, [this] {
         if (!_confirmSessionChange()) return;
         _p->sessionMgr->newSession();
+        _p->topBar->setDocumentPaths({}, {});
     })->setShortcut(QKeySequence::New);
 
     fileMenu->addAction(QStringLiteral("保存会话"), this, [this] {
-        _p->sessionMgr->save();
+        if (auto* session = dynamic_cast<SessionManager*>(_p->sessionMgr)) session->requestSave();
+        else _p->sessionMgr->save();
     })->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_S));
     fileMenu->addAction(QStringLiteral("会话另存为..."), this, [this] {
-        _p->sessionMgr->saveAs();
+        if (auto* session = dynamic_cast<SessionManager*>(_p->sessionMgr)) session->requestSave(true);
+        else _p->sessionMgr->saveAs();
     });
 
     fileMenu->addSeparator();
     fileMenu->addAction(QStringLiteral("保存批注..."), this, [this] {
-        if (!_p->currentPath.isEmpty()) {
+        if (!_p->currentPath.isEmpty() && _p->playbackCtrl->isValid() &&
+            _p->playbackCtrl->currentPath() == _p->currentPath) {
             auto* annotationService = resolveAnnotationService(_p->annotationService, _annoMgr.get());
             const auto path = AnnotationStorage::getReviewPath(_p->currentPath);
             if (!annotationService || !AnnotationStorage::save(annotationService->annotations(), path))
@@ -832,6 +893,8 @@ void MainWindow::_setupMenuBar()
         MediaOutputGuard guard(path);
         auto* list = _p->playlist->model();
         bool conflict = guard.matches(_p->currentPath);
+        if (auto* ctrl = dynamic_cast<PlaybackController*>(_p->playbackCtrl.get()))
+            conflict = conflict || guard.conflicts(ctrl->comparePath(), {}, ctrl->compareSequenceFps() > 0.);
         for (int row = 0; !conflict && row < list->rowCount(); ++row) {
             const auto& shot = list->shotAt(row);
             conflict = guard.conflicts(shot.path, shot.otioClip, shot.otioSequence ||
@@ -1214,9 +1277,12 @@ void MainWindow::_setupMenuBar()
 
     auto* actLeft = viewMenu->addAction(QStringLiteral("左侧面板"));
     _p->leftPanelAction = actLeft;
+    connect(_p->topBar->leftButton(), &QToolButton::clicked, actLeft, &QAction::trigger);
     actLeft->setCheckable(true);
     actLeft->setChecked(true);
     connect(actLeft, &QAction::toggled, this, [this](bool v) {
+        if (_p->topBar->focusButton()->isChecked())
+            _p->topBar->focusButton()->setChecked(false);
         _p->leftVisible = v;
         if (v) {
             _p->activeSidePanel = 1;
@@ -1226,10 +1292,19 @@ void MainWindow::_setupMenuBar()
 
     auto* actRight = viewMenu->addAction(QStringLiteral("右侧面板"));
     _p->rightPanelAction = actRight;
+    connect(_p->topBar->rightButton(), &QToolButton::clicked, actRight, &QAction::trigger);
+    connect(_p->topBar->focusButton(), &QToolButton::toggled, this, [this](bool focus) {
+        if (!_p->viewer) return;
+        _p->viewer->setChromeVisible(!focus);
+        _applyAdaptiveSidePanelLayout(true);
+        _p->viewer->setFocus(Qt::OtherFocusReason);
+    });
     actRight->setCheckable(true);
     actRight->setChecked(_p->reviewPanel != nullptr);
     actRight->setEnabled(_p->reviewPanel != nullptr);
     connect(actRight, &QAction::toggled, this, [this](bool v) {
+        if (_p->topBar->focusButton()->isChecked())
+            _p->topBar->focusButton()->setChecked(false);
         _p->rightVisible = v;
         if (v) {
             _p->activeSidePanel = 2;
@@ -1239,6 +1314,12 @@ void MainWindow::_setupMenuBar()
 
     viewMenu->addSeparator();
     auto* actAnno = viewMenu->addAction(QStringLiteral("批注工具"));
+    auto* previousNote=viewMenu->addAction(QStringLiteral("上一条批注"));
+    auto* nextNote=viewMenu->addAction(QStringLiteral("下一条批注"));
+    previousNote->setObjectName(QStringLiteral("ReviewPrevious"));
+    nextNote->setObjectName(QStringLiteral("ReviewNext"));
+    connect(previousNote,&QAction::triggered,this,[this]{ _p->timeline->stepReview(-1); });
+    connect(nextNote,&QAction::triggered,this,[this]{ _p->timeline->stepReview(1); });
     actAnno->setCheckable(true);
     actAnno->setChecked(_p->annoToolbar != nullptr);
     actAnno->setEnabled(_p->annoToolbar != nullptr);
@@ -1617,8 +1698,10 @@ void MainWindow::_loadHostExtensionContributions()
         return false;
     });
     addBuiltIn({QStringLiteral("annotation.delete"), QStringLiteral("删除批注"), {}, {}, {}, QStringLiteral("Delete")}, [this](bool) {
-        if (auto* service = resolveAnnotationService(_p->annotationService, _annoMgr.get())) return service->removeSelectedAnnotation();
-        return false;
+        auto* service = resolveAnnotationService(_p->annotationService, _annoMgr.get());
+        if (!service || !_p->playbackCtrl || !_p->playbackCtrl->isValid()) return false;
+        if (releaseOffFrameSelection(_annoMgr.get(), _p->playbackCtrl->currentFrame())) return true;
+        return service->removeSelectedAnnotation();
     });
     addBuiltIn({QStringLiteral("annotation.undo"), QStringLiteral("撤销批注"), {}, {}, {}, QStringLiteral("Ctrl+Z")}, [this](bool) {
         if (auto* service = resolveAnnotationService(_p->annotationService, _annoMgr.get())) { service->undo(); return true; }
@@ -2196,75 +2279,119 @@ void MainWindow::_setupStatusBar()
 {
     auto* sb = statusBar();
     sb->setSizeGripEnabled(false);
-    auto mk = [this](const QString& text, const QString& color=kSec, bool primary=false) -> QLabel* {
-        auto* l = new QLabel(text, this);
+    sb->setFixedHeight(37);
+    auto mk = [sb](const QString& text) {
+        auto* l = new QLabel(text,sb);
+        l->setTextFormat(Qt::PlainText);
         l->setAlignment(Qt::AlignCenter);
-        // Keep the diagnostics row readable at the 1120px minimum window
-        // without letting secondary chips squeeze the playback controls.
-        l->setMinimumWidth(primary ? 76 : 58);
-        l->setMaximumWidth(primary ? 104 : 92);
-        l->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Preferred);
-        l->setStyleSheet(QString(
-            "QLabel{color:%1;font-size:10px;font-weight:%2;padding:3px 6px;background:%3;"
-            "border:1px solid %4;border-radius:6px;}")
-            .arg(
-                color,
-                primary ? QStringLiteral("600") : QStringLiteral("500"),
-                primary ? QStringLiteral("#151b22") : QStringLiteral("#111418"),
-                primary ? QStringLiteral("rgba(255,140,50,0.16)")
-                        : QStringLiteral("rgba(255,255,255,0.055)")));
+        l->setSizePolicy(QSizePolicy::Preferred,QSizePolicy::Preferred);
+        l->setStyleSheet(QStringLiteral("QLabel{background:transparent;font-size:13px;padding:0 8px;border:none;}"));
         return l;
     };
 
-    _p->lblCodec   = mk("--",      kAccent);
-    _p->lblRes     = mk("--",      kText);
-    _p->lblBitrate = mk("码率: --", kText, true);
-    _p->lblBitrate->setMinimumWidth(78);
-    _p->lblBitrate->setMaximumWidth(112);
-    _p->lblFPS     = mk("-- FPS",  kText, true);
-    _p->lblDecoder = mk("--",      kAccent);
-    _p->lblDropped = mk("Dropped:0", kText, true);
-    _p->lblCache   = mk("Cache:0.0%", kText, true);
-    _p->lblCPU     = mk("CPU:0.0%", kSec);
-    _p->lblGPU     = mk("GPU:0.0%", kSec);
-    _p->lblMem     = mk("Memory:0.0%", kSec);
-    _p->lblOcio    = mk("OCIO: Off", kSec);
-    _p->lblUpdate  = mk(QStringLiteral("发现新版本"), kAccent);
+    _p->lblCodec   = mk("--");
+    _p->lblRes     = mk("--");
+    _p->lblBitrate = mk(QStringLiteral("码率: --"));
+    _p->lblFPS     = mk("-- FPS");
+    _p->lblDecoder = mk("--");
+    _p->lblDropped = mk("Dropped:0");
+    _p->lblCache   = mk(QStringLiteral("缓存  0%"));
+    _p->lblCPU     = mk("CPU:0.0%");
+    _p->lblGPU     = mk("GPU:0.0%");
+    _p->lblMem     = mk("Memory:0.0%");
+    _p->lblOcio    = mk(QStringLiteral("OCIO 关闭"));
+    _p->lblUpdate  = mk(QStringLiteral("发现新版本"));
     _p->lblUpdate->setVisible(false);
     _p->lblUpdate->setCursor(Qt::PointingHandCursor);
     _p->lblUpdate->setTextFormat(Qt::RichText);
     _p->lblUpdate->setTextInteractionFlags(Qt::LinksAccessibleByMouse);
     connect(_p->lblUpdate, &QLabel::linkActivated, this, [this]() { _checkForUpdates(true, false); });
     _p->lblView = mk(QStringLiteral("View: %1").arg(
-        _p->ocioManager ? _p->ocioManager->currentView() : QStringLiteral("sRGB")), kText);
-    auto* lblMeter = mk(QStringLiteral("响度：未测量"), kSec);
+        _p->ocioManager ? _p->ocioManager->currentView() : QStringLiteral("sRGB")));
+    auto* lblMeter = mk(QStringLiteral("响度：未测量"));
     lblMeter->setObjectName(QStringLiteral("audioLoudnessStatus"));
     lblMeter->setToolTip(QStringLiteral("当前没有接入实时响度分析；此处不代表测得的音量或 LUFS。"));
-    lblMeter->setMinimumWidth(145);
-    lblMeter->setMaximumWidth(190);
 
     _p->lblCPU->setToolTip(QStringLiteral("系统总 CPU 使用率"));
     _p->lblGPU->setToolTip(QStringLiteral("系统最繁忙 GPU 引擎使用率"));
     _p->lblMem->setToolTip(QStringLiteral("系统总内存使用率"));
     _p->lblDropped->setToolTip(QStringLiteral("当前播放会话的累计丢帧数"));
     _p->lblCache->setToolTip(QStringLiteral("当前媒体读取缓存占用"));
-    _p->lblBitrate->setToolTip(QStringLiteral("当前视频文件的平均总码率；读取不到时显示 --"));
+    _p->lblBitrate->setToolTip(QStringLiteral("文件平均总码率。若文件未提供总码率，则显示视频流码率。无法读取时显示 --。"));
 
-    sb->addWidget(_p->lblCodec);
+    auto separator = [sb] {
+        auto* line = new QFrame(sb);
+        line->setFixedSize(1,14);
+        line->setStyleSheet(QStringLiteral("background:palette(mid);border:0;"));
+        sb->addWidget(line);
+    };
+    auto* monitor = new QLabel(sb);
+    monitor->setPixmap(review::icon(review::Glyph::Monitor).pixmap(QSize(17,17),devicePixelRatioF()));
+    monitor->setFixedWidth(39);
+    monitor->setAlignment(Qt::AlignRight|Qt::AlignVCenter);
+    sb->addWidget(monitor);
+    _p->lblRes->setObjectName(QStringLiteral("ReviewResolution"));
+    _p->lblCodec->setObjectName(QStringLiteral("ReviewCodec"));
+    _p->lblBitrate->setObjectName(QStringLiteral("ReviewBitrate"));
+    auto* rate = mk(QStringLiteral("— FPS"));
+    rate->setObjectName(QStringLiteral("ReviewSourceFps"));
+    rate->setMinimumHeight(32);
+    rate->setToolTip(QStringLiteral("素材帧率"));
+    auto updateRate = [this,rate] {
+        const double fps = _p->playbackCtrl->isValid() ? _p->playbackCtrl->fps() : 0.;
+        rate->setText(fps>0.?QStringLiteral("%1 FPS").arg(fps,0,'g',6):QStringLiteral("— FPS"));
+    };
+    connect(_p->playbackCtrl->signalProxy(),&PlaybackServiceSignals::fileOpened,this,updateRate);
+    connect(_p->playbackCtrl->signalProxy(),&PlaybackServiceSignals::fpsChanged,this,updateRate);
+    connect(_p->viewer,&ViewerWidget::resolutionChanged,rate,[rate](int w,int h) {
+        if (w<=0 || h<=0) rate->setText(QStringLiteral("— FPS"));
+    });
     sb->addWidget(_p->lblRes);
+    separator();
+    sb->addWidget(rate);
+    separator();
+    sb->addWidget(_p->lblCodec);
+    separator();
     sb->addWidget(_p->lblBitrate);
-    sb->addWidget(_p->lblFPS);
-    sb->addWidget(_p->lblDecoder);
-    sb->addWidget(_p->lblDropped);
-    sb->addWidget(_p->lblCache);
-    sb->addWidget(_p->lblCPU);
-    sb->addWidget(_p->lblGPU);
-    sb->addWidget(_p->lblMem);
+    separator();
     sb->addWidget(_p->lblOcio);
-    sb->addWidget(_p->lblView);
-    sb->addWidget(lblMeter, 1);
-    sb->addPermanentWidget(_p->lblUpdate, 0);
-
+    auto* space = new QWidget(sb);
+    space->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Preferred);
+    sb->addWidget(space,1);
+    // Keep all live diagnostics available without resizing the transport
+    // every time a frame-rate estimate or memory counter changes.
+    const QList<QLabel*> details = {_p->lblFPS,_p->lblDropped,_p->lblBitrate,_p->lblDecoder,
+        _p->lblCPU,_p->lblGPU,_p->lblMem,_p->lblView,lblMeter};
+    // The status row and the diagnostics menu share the same bitrate value.
+    for (auto* label : details) {
+        if (label != _p->lblBitrate) label->hide();
+    }
+    auto* stats = new QToolButton(sb);
+    stats->setObjectName(QStringLiteral("ReviewDiagnostics"));
+    stats->setAccessibleName(QStringLiteral("播放性能详情"));
+    stats->setToolTip(QStringLiteral("播放帧率、解码、资源占用和色彩信息"));
+    stats->setFixedSize(33,28);
+    stats->setIcon(review::icon(review::Glyph::Layers,QColor("#82c8ba")));
+    stats->setStyleSheet(review::flatButtons());
+    stats->setPopupMode(QToolButton::InstantPopup);
+    auto* metrics = new QMenu(stats);
+    stats->setMenu(metrics);
+    connect(metrics,&QMenu::aboutToShow,metrics,[metrics,details] {
+        metrics->clear();
+        metrics->addSection(QStringLiteral("播放性能"));
+        for(int i=0;i<details.size();++i) {
+            QString label=details[i]->text();
+            if (i==0) label=QStringLiteral("实际播放   %1").arg(label);
+            if (i==3) label=QStringLiteral("解码器   %1").arg(label);
+            if (i==4) metrics->addSeparator();
+            metrics->addAction(label)->setToolTip(details[i]->toolTip());
+        }
+    });
+    sb->addPermanentWidget(_p->lblUpdate);
+    sb->addPermanentWidget(stats);
+    sb->addPermanentWidget(_p->lblCache);
+    _p->lblCache->setObjectName(QStringLiteral("ReviewCache"));
+    _p->lblCache->setStyleSheet(QStringLiteral("QLabel{background:transparent;font-size:13px;padding:0 20px 0 3px;border:none;}"));
     // Wire to real data
     connect(_p->viewer, &ViewerWidget::resolutionChanged, this, [this](int w, int h){
         _p->lblRes->setText(QString("%1x%2").arg(w).arg(h));
@@ -2513,7 +2640,7 @@ bool MainWindow::_downloadAndLaunchInstaller(const QString& targetVersion)
 
 void MainWindow::_offerDownloadedUpdate(UpdateInstallResult installer)
 {
-    if (_p->updateClosing) return;
+    if (_p->updateClosing || _p->installOnClose) return;
     QMessageBox prompt(QMessageBox::Information, QStringLiteral("更新已准备好"),
         QStringLiteral("安装包已通过完整性校验。立即安装将关闭 CGPlay，请先保存需要保留的工作。"),
         QMessageBox::NoButton, this);
@@ -2521,7 +2648,7 @@ void MainWindow::_offerDownloadedUpdate(UpdateInstallResult installer)
     prompt.addButton(QStringLiteral("稍后安装"), QMessageBox::RejectRole);
     prompt.setDetailedText(QStringLiteral("安装包位置：%1").arg(installer.installerPath));
     prompt.exec();
-    if (prompt.clickedButton() != install || _p->updateClosing) return;
+    if (prompt.clickedButton() != install || _p->updateClosing || _p->installOnClose) return;
     // This action exits the entire application, including other player windows.
     // Recheck after the modal prompt before starting the installer exit launcher.
     if (RecordingService::hasActiveSessions()) {
@@ -2529,13 +2656,10 @@ void MainWindow::_offerDownloadedUpdate(UpdateInstallResult installer)
             QStringLiteral("还有窗口正在录屏或保存录像。请先停止录屏并等待保存完成，再安装已下载的更新。"));
         return;
     }
-    QString error;
-    if (!UpdateService::launchInstaller(installer, &error)) {
-        QMessageBox::warning(this, QStringLiteral("启动安装失败"), error);
-        return;
-    }
+    // Launching the helper arms a wait for this process to exit. A canceled
+    // save or deferred close must not leave such a helper behind.
+    _p->installOnClose = std::make_shared<UpdateInstallResult>(std::move(installer));
     close();
-    QCoreApplication::quit();
 }
 
 void MainWindow::_setUpdateStatusBadge(const QString& text, const QString& color, const QString& toolTip)
@@ -2619,13 +2743,18 @@ void MainWindow::_connectSignals()
         });
         connect(playbackSignals, &PlaybackServiceSignals::currentFrameChanged, this, [this](int frame, int) {
             _updateGeneratedSubtitleForFrame(frame);
+            releaseOffFrameSelection(_annoMgr.get(), frame);
+            if (_p->reviewPanel) _p->reviewPanel->setPlaybackFrame(frame);
         });
         connect(playbackSignals, &PlaybackServiceSignals::inOutPointsChanged, this, [this](int in, int out) {
             if (_p->sessionMgr && (in >= 0 || out >= 0 || _p->sessionMgr->hasSession()))
                 _p->sessionMgr->markDirty();
         });
-        connect(playbackSignals, &PlaybackServiceSignals::fileOpenFailed, this, [this](const QString& path, const QString&) {
-            if (path != _p->currentPath) return;
+        connect(playbackSignals, &PlaybackServiceSignals::fileOpenFailed, this, [this](const QString&, const QString&) {
+            // Failure belongs to the candidate, while currentPath still names
+            // the last working player. A newer probe owns its own pending B.
+            if (_p->mediaProbeJob) return;
+            disconnect(_p->playlistOpenConnection);
             _p->autoPlayPending = false;
             _p->pendingComparePath.clear();
         });
@@ -2634,7 +2763,8 @@ void MainWindow::_connectSignals()
             if (!player || !_p->playbackCtrl) {
                 return;
             }
-            const bool autoPlay = _p->autoPlayPending;
+            const auto* session = dynamic_cast<SessionManager*>(_p->sessionMgr);
+            const bool autoPlay = _p->autoPlayPending && !(session && session->isRestoring());
             _p->autoPlayPending = false;
             const QString comparePath = _p->pendingComparePath;
             _p->pendingComparePath.clear();
@@ -2685,9 +2815,6 @@ void MainWindow::_connectSignals()
     connect(_p->playlist, &PlaylistPanel::shotsRemoved, this, closeIfCurrentWasRemoved);
     connect(_p->playlist, &PlaylistPanel::playlistCleared, this, closeIfCurrentWasRemoved);
     connect(_p->playlist, &PlaylistPanel::shotASelected, this, [this](const QString& p){
-        _p->compareBar->setShotALabel(QFileInfo(p).completeBaseName());
-        _p->compareBar->setShotBLabel(QStringLiteral("--"));
-        _p->compareBar->setCompareMode(0);
         _p->compareBar->show();
         _openPlaylistItem(p);
     });
@@ -2703,17 +2830,12 @@ void MainWindow::_connectSignals()
         if (auto* vp = _p->viewer->viewport()) vp->setCompareOptions(o);
     });
     connect(_p->compareBar, &CompareToolbar::shotAFileDropped, this, [this](const QString& p){
-        QFileInfo fi(p); _p->compareBar->setShotALabel(fi.completeBaseName());
-        if (_p->compareBar->isAutoClearB()) { _p->compareBar->setShotBLabel("--"); _p->compareBar->setCompareMode(0); }
         openFile(p);
     });
     connect(_p->compareBar, &CompareToolbar::shotBFileDropped, this, [this](const QString& p){
         _selectCompareB(p);
     });
     connect(_p->viewer, &ViewerWidget::droppedFile, this, [this](const QString& p){
-        _p->compareBar->setShotALabel(QFileInfo(p).completeBaseName());
-        _p->compareBar->setShotBLabel(QStringLiteral("--"));
-        _p->compareBar->setCompareMode(0);
         openFile(p);
     });
     connect(_p->viewer, &ViewerWidget::compareRequested, this, [this]{
@@ -2743,10 +2865,36 @@ void MainWindow::_connectReviewPanelSignals(ReviewPanel* panel)
     }
 
     QObject::disconnect(panel, nullptr, this, nullptr);
+    // The loadable panel and the built-in panel share this manager. Keep
+    // one undo entry per reply or status change on either ownership path.
+    connect(panel,&ReviewPanel::replyRequested,this,[this](const QString& id,const QString& text) {
+        const auto* item=_annoMgr ? _annoMgr->get(id) : nullptr;
+        if (!item || text.trimmed().isEmpty()) return;
+        auto updated=*item;
+        updated.addComment(text.trimmed(),QStringLiteral("用户"),item->status,item->assignee);
+        _annoMgr->update(id,updated);
+        _annoMgr->selectAnnotation(id);
+    });
+    connect(panel,&ReviewPanel::statusRequested,this,[this](const QString& id,int status) {
+        const auto* item=_annoMgr ? _annoMgr->get(id) : nullptr;
+        if (!item || status<0 || status>=int(ReviewStatus::_COUNT) || int(item->status)==status) return;
+        auto updated=*item;
+        updated.status=ReviewStatus(status);
+        _annoMgr->update(id,updated);
+        _annoMgr->selectAnnotation(id);
+    });
+    if (auto* close = panel->findChild<QToolButton*>(QStringLiteral("ReviewClosePanel"))) {
+        QObject::disconnect(close, &QToolButton::clicked, this, nullptr);
+        connect(close, &QToolButton::clicked, this, [this] {
+            if (_p->rightPanelAction) _p->rightPanelAction->setChecked(false);
+        });
+    }
     // Provider-owned panels already dispatch these actions. A second handler
     // would add two notes or two undo entries for a single accepted dialog.
     if (panel->property("cgplay.annotationActionsBound").toBool()) return;
     connect(panel, &ReviewPanel::jumpToFrame, this, [this](int f) {
+        if (!_p->playbackCtrl->isValid() || f < 0 || f >= _p->playbackCtrl->totalFrames()) return;
+        _p->playbackCtrl->pause();
         _p->playbackCtrl->seekToFrame(f);
     });
     connect(panel, &ReviewPanel::annotationSelected, this, [this](const QString& id) {

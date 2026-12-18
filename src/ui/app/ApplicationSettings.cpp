@@ -1344,6 +1344,7 @@ void MainWindow::_installSettingsWidgets(ReviewPanel* panel)
         _p->leftVisible = workspace.panels.contains(QStringLiteral("playlist")) ? playlistPanel.visible : true;
         _p->rightVisible = workspace.panels.contains(QStringLiteral("review")) ? reviewPanel.visible : true;
         if (playlistPanel.size > 0) _p->lastLeftPanelWidth = playlistPanel.size;
+        _p->sideWidthsCustom = playlistPanel.size > 0 || reviewPanel.size > 0;
         if (reviewPanel.size > 0) _p->lastRightPanelWidth = reviewPanel.size;
         if (preset == QStringLiteral("默认审片")) {
             _p->leftVisible = true;
@@ -2440,6 +2441,8 @@ void MainWindow::_installSettingsWidgets(ReviewPanel* panel)
         _p->leftVisible = true;
         _p->rightVisible = true;
         _p->activeSidePanel = 2;
+        _p->sideWidthsCustom = false;
+        if (_p->topBar) _p->topBar->focusButton()->setChecked(false);
         _applyAdaptiveSidePanelLayout(true);
         if (_p->windowSettings) {
             _p->windowSettings->setValue(QStringLiteral("layout/leftPanelVisible"), true);

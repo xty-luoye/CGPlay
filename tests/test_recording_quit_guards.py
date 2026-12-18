@@ -20,10 +20,18 @@ FIXTURE=r'''
 #include <QJsonObject>
 #include <QJsonDocument>
 #include <QFile>
+#include <QFutureWatcher>
+#include <QPointer>
+#include <QPromise>
+#include <QTimer>
+#include <atomic>
 #include <memory>
+#include <utility>
 #include <windows.h>
 namespace cgplay {
 static bool active=false, becameBusy=false, chooseInstall=true, launchSucceeds=true, deferred=false;
+static bool allowClose=true, startRecordingAtSave=false;
+static int savePrompts=0, recoveryClears=0;
 static int prompts=0, launched=0, closed=0, quit=0, notices=0, warnings=0;
 struct UpdateInstallResult { QString installerPath="unused-test-installer.exe"; };
 struct RecordingService { static bool hasActiveSessions() { return active; } };
@@ -39,13 +47,29 @@ struct QMessageBox {
  static void information(QWidget*,const QString&,const QString&) { ++notices; }
  static void warning(QWidget*,const QString&,const QString&) { ++warnings; }
 };
-struct SubtitleState { bool subtitleGenerationBusy=false; };
-struct SubtitleSession { SubtitleState value; SubtitleState& state() { return value; } };
-struct Private { bool updateClosing=false; SubtitleSession subtitleSession; };
+struct SubtitleState { bool subtitleGenerationBusy=false; QPointer<QFutureWatcher<void>> subtitleGenerationWatcher; };
+struct SubtitleSession {
+ SubtitleState value; SubtitleState& state() { return value; }
+ bool canceled=false;
+ void cancelTasks() { canceled=true; }
+};
+struct Transfer { std::atomic<bool> cancelled{false}; };
+struct Session { void disableAutoSave() {} void clearRecovery() { ++recoveryClears; } };
+struct Fullscreen { void shutdown() {} };
+struct Private {
+ bool updateClosing=false;
+ SubtitleSession subtitleSession;
+ std::shared_ptr<UpdateInstallResult> installOnClose;
+ std::shared_ptr<Transfer> updateCheckState=std::make_shared<Transfer>(),updateDownloadState=std::make_shared<Transfer>();
+ std::shared_ptr<Session> sessionMgr=std::make_shared<Session>();
+ std::shared_ptr<Fullscreen> fullscreen;
+};
 class MainWindow: public QMainWindow {
 public:
  std::unique_ptr<Private> _p=std::make_unique<Private>();
- bool close() { ++closed; return true; }
+ bool _confirmSessionChange() { ++savePrompts; if(startRecordingAtSave)active=true; return allowClose; }
+ void _closeCurrentMedia() { ++closed; }
+ void _saveState() {}
  bool _deferCloseForRecording() { return deferred; }
  void _offerDownloadedUpdate(UpdateInstallResult);
  void closeEvent(QCloseEvent*) override;
@@ -59,25 +83,58 @@ int main(int argc,char**argv) {
  QJsonArray checks;
  const auto check=[&](const char*name,bool pass) { checks.append(QJsonObject{{"name",name},{"passed",pass}}); };
  using namespace cgplay;
- const auto reset=[] { active=becameBusy=deferred=false;chooseInstall=launchSucceeds=true;prompts=launched=closed=quit=notices=warnings=0; };
  MainWindow window;window.setAttribute(Qt::WA_DontShowOnScreen);window.setAttribute(Qt::WA_ShowWithoutActivating);
+ const auto drain=[] { for(int i=0;i<5;++i) QApplication::processEvents(); };
+ const auto reset=[&] {
+  drain();window._p=std::make_unique<Private>();
+  active=becameBusy=deferred=startRecordingAtSave=false;
+  allowClose=chooseInstall=launchSucceeds=true;
+  prompts=launched=closed=quit=notices=warnings=savePrompts=recoveryClears=0;
+ };
  reset();active=true;window._offerDownloadedUpdate({});
  check("active recording blocks installer launcher and global exit",launched==0&&closed==0&&quit==0&&notices==1);
  reset();becameBusy=true;window._offerDownloadedUpdate({});
  check("recording started during confirmation is rechecked",launched==0&&closed==0&&quit==0&&notices==1);
- reset();window._offerDownloadedUpdate({});
- check("idle update installation still launches then exits",launched==1&&closed==1&&quit==1);
+ reset();window._offerDownloadedUpdate({});drain();
+ check("idle update installation still launches then exits",launched==1&&closed==1&&quit==1&&savePrompts==1&&recoveryClears==1);
  reset();chooseInstall=false;window._offerDownloadedUpdate({});
  check("later install does not launch or exit",launched==0&&closed==0&&quit==0);
- reset();launchSucceeds=false;window._offerDownloadedUpdate({});
- check("launcher failure does not close or exit",launched==1&&closed==0&&quit==0&&warnings==1);
+ reset();launchSucceeds=false;window._offerDownloadedUpdate({});drain();
+ check("launcher failure does not close or exit",launched==1&&closed==0&&quit==0&&warnings==1&&
+       recoveryClears==0&&!window._p->installOnClose&&!window._p->updateClosing);
+ launchSucceeds=true;window._offerDownloadedUpdate({});drain();
+ check("failed launch can be retried explicitly",launched==2&&closed==1&&quit==1);
+ reset();allowClose=false;window._offerDownloadedUpdate({});drain();
+ check("cancel or failed save prevents scheduling an installer",savePrompts==1&&launched==0&&quit==0&&closed==0&&
+       recoveryClears==0&&!window._p->installOnClose&&!window._p->updateClosing&&!window._p->updateCheckState->cancelled);
+ allowClose=true;window.close();drain();
+ check("a later ordinary close cannot revive a canceled install",launched==0&&quit==0&&closed==1);
+ reset();startRecordingAtSave=true;window._offerDownloadedUpdate({});drain();
+ check("recording started inside save prompt blocks install",notices==1&&launched==0&&quit==0&&closed==0&&
+       !window._p->installOnClose&&recoveryClears==0);
  reset();window._p->updateClosing=true;window._offerDownloadedUpdate({});
  check("closing window does not show install prompt",prompts==0&&launched==0&&quit==0);window._p->updateClosing=false;
  reset();active=true;window._p->subtitleSession.value.subtitleGenerationBusy=true;QCloseEvent busy;
  window.closeEvent(&busy);
  check("other recording prevents subtitle global-exit branch",!busy.isAccepted()&&!window._p->updateClosing&&!window.statusBar()->currentMessage().isEmpty());
  reset();window._p->subtitleSession.value.subtitleGenerationBusy=true;QCloseEvent idle;window.closeEvent(&idle);
- check("no recording leaves legacy subtitle close branch reachable",idle.isAccepted());
+ check("busy subtitle defers close until completion",!idle.isAccepted()&&window._p->subtitleSession.canceled&&
+       !window._p->updateClosing&&savePrompts==0&&recoveryClears==0);
+ for(const bool accept:{false,true}) {
+  reset();QFutureWatcher<void> watcher;QPromise<void> promise;promise.start();
+  auto& state=window._p->subtitleSession.value;
+  state.subtitleGenerationBusy=true;state.subtitleGenerationWatcher=&watcher;
+  QObject::connect(&watcher,&QFutureWatcherBase::finished,&window,[&]{state.subtitleGenerationBusy=false;state.subtitleGenerationWatcher.clear();});
+  watcher.setFuture(promise.future());
+  window._offerDownloadedUpdate({});window._offerDownloadedUpdate({});drain();
+  check(accept?"pending installer waits for subtitle completion":"deferred installer still permits a veto",
+        prompts==1&&launched==0&&quit==0&&closed==0&&savePrompts==0&&window._p->installOnClose&&
+        window._p->subtitleSession.canceled&&!window._p->updateClosing);
+  allowClose=accept;promise.finish();drain();
+  check(accept?"subtitle completion accepts exactly one installer":"canceled save after subtitle completion keeps recovery",
+        !window._p->installOnClose&&savePrompts==1&&launched==int(accept)&&quit==int(accept)&&
+        closed==int(accept)&&recoveryClears==int(accept)&&window._p->updateClosing==accept);
+ }
  reset();active=true;window._p->subtitleSession.value.subtitleGenerationBusy=false;QCloseEvent other;window.closeEvent(&other);
  check("ordinary unrelated window close stays allowed",other.isAccepted());
  reset();active=true;deferred=true;QCloseEvent own;window.closeEvent(&own);
@@ -102,7 +159,7 @@ class RecordingQuitGuards(unittest.TestCase):
         inputs=(ROOT/'src/ui/app/ApplicationInput.cpp').read_text(encoding='utf-8-sig')
         update=application[application.index('void MainWindow::_offerDownloadedUpdate('):application.index('void MainWindow::_setUpdateStatusBadge(')]
         close=inputs[inputs.index('void MainWindow::closeEvent('):]
-        close=close[:close.index('    _p->updateClosing = true;')]+'    event->accept();\n}\n'
+        close=close[:close.index('void MainWindow::dragEnterEvent(')]
         (OUT/'runner.cpp').write_text(FIXTURE.replace('// UPDATE_METHOD',update).replace('// CLOSE_GUARD',close),encoding='utf-8')
         cmake='''cmake_minimum_required(VERSION 3.21)
 project(RecordingQuitGuards LANGUAGES CXX)
@@ -134,7 +191,7 @@ target_compile_options(recording_quit_guards PRIVATE /utf-8)
         (OUT/'report.json').write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding='utf-8')
         self.assertTrue(report['passed'],report)
         self.assertEqual(0,report['visiblePlatformWindows'])
-        self.assertEqual(10,len(report['checks']))
+        self.assertEqual(18,len(report['checks']))
 
 
 if __name__=='__main__':unittest.main()
