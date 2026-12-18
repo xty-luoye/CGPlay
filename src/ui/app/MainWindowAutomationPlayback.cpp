@@ -470,7 +470,34 @@ QJsonArray MainWindow::_runPlaybackInteractionSmokeChecks(const QString& mediaPa
         auto* volume = bar->findChild<QWidget*>("PlaybackBarVolumePopup");
         add("Playback volume control", _executeCommandId("audio.openVolume") && volume &&
             volume->isVisible() && volume->findChild<QSlider*>());
+        auto* speaker = bar->findChild<QToolButton*>(QStringLiteral("PlaybackBarMute"));
+        auto* mute = volume ? volume->findChild<QToolButton*>(QStringLiteral("PlaybackBarMutePopup")) : nullptr;
+        bool commandMuted = false, popupUnmuted = false, glyphChanged = false, glyphRestored = false;
+        if (speaker && mute && volume->isVisible()) {
+            const bool wasMuted = playback->isMuted();
+            playback->setMute(false);
+            const auto captureSpeaker = [&](const QString& name) {
+                const QImage pixels = speaker->grab().toImage();
+                if (!evidence.isEmpty()) pixels.save(QDir(evidence).filePath(name + ".png"));
+                return pixels;
+            };
+            const QImage initial = captureSpeaker(QStringLiteral("speaker_on"));
+            commandMuted = _executeCommandId("audio.toggleMute") && playback->isMuted() &&
+                mute->isChecked() && speaker->toolTip().contains(QStringLiteral("当前已静音"));
+            const QImage muted = captureSpeaker(QStringLiteral("speaker_muted"));
+            glyphChanged = !initial.isNull() && !muted.isNull() && initial.size() == muted.size() &&
+                initial != muted && speaker->icon().pixmap(speaker->iconSize()).toImage() ==
+                    speaker->property("cgplay.originalIcon").value<QIcon>().pixmap(speaker->iconSize()).toImage();
+            mute->click();
+            popupUnmuted = !playback->isMuted() && !mute->isChecked() &&
+                !speaker->toolTip().contains(QStringLiteral("当前已静音"));
+            glyphRestored = captureSpeaker(QStringLiteral("speaker_restored")) == initial;
+            playback->setMute(wasMuted);
+        }
         if (volume) volume->hide();
+        add("Mute icon follows command and popup", commandMuted && popupUnmuted && glyphChanged && glyphRestored,
+            {{"commandMuted", commandMuted}, {"popupUnmuted", popupUnmuted},
+             {"glyphChanged", glyphChanged}, {"glyphRestored", glyphRestored}});
 
         // Preload a translated cue covering the clip. This check never needs
         // a provider, an API key, or an external subtitle job.

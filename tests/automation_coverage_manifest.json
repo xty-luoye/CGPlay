@@ -74,7 +74,7 @@
       "test": "playback-interaction:Playback loop control; state-switch:Loop preference survives media switch; Controls share service loop state"
     },
     "audio.toggleMute": {
-      "test": "player-smoke:M",
+      "test": "player-smoke:M; playback-interaction:Mute icon follows command and popup",
       "shortcutTest": "player-smoke:M"
     },
     "audio.volumeUp": {

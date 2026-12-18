@@ -315,7 +315,10 @@ class CustomizationSchemaTests(unittest.TestCase):
         self.assertIn('_btnMute->setCheckable(false)', playback)
         self.assertNotIn('_btnMute->setChecked(', playback)
         self.assertIn('mutePopupButton->setChecked(_playback && _playback->isMuted())', playback)
-        self.assertIn('const QIcon stateIcon = review::icon(muted ? Glyph::Muted : Glyph::Speaker)', playback)
+        on_mute = playback.split("&PlaybackServiceSignals::muteChanged, this,", 1)[1].split("});", 1)[0]
+        self.assertIn('const QIcon stateIcon = review::icon(muted ? Glyph::Muted : Glyph::Speaker)', on_mute)
+        self.assertIn('_btnMute->setIcon(stateIcon)', on_mute)
+        self.assertIn('_btnMute->setProperty("cgplay.originalIcon", QVariant::fromValue(stateIcon))', on_mute)
         self.assertIn('_btnMute->setIcon(review::icon(_playback && _playback->isMuted()?Glyph::Muted:Glyph::Speaker))', playback)
         self.assertIn('cgplay.originalIcon', playback)
         self.assertIn('updateCommandPresentationState(_btnMute,', playback)

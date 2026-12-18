@@ -436,6 +436,7 @@ PlaybackBar::PlaybackBar(std::shared_ptr<IPlaybackService> playback, QWidget* pa
 
         connect(_playback->signalProxy(), &PlaybackServiceSignals::muteChanged, this, [this](bool muted) {
             const QIcon stateIcon = review::icon(muted ? Glyph::Muted : Glyph::Speaker);
+            _btnMute->setIcon(stateIcon);
             _btnMute->setProperty("cgplay.originalIcon", QVariant::fromValue(stateIcon));
             _btnMute->setProperty("cgplay.lastStyledIconKey", QVariant());
             updateCommandPresentationState(_btnMute, QStringLiteral("打开音量控制"),
