@@ -66,12 +66,51 @@ struct State {
 State& state() { static auto* value = new State; return *value; }
 } // namespace
 
+// QLockFile writes and flushes process metadata. Doing that for every
+// filmstrip cell stalls a whole batch on a busy drive, even on cache hits.
+// A Windows create-exclusive handle on the very same lock path also excludes
+// older builds. The kernel removes our own file on close or process exit.
+namespace {
+class FrameLock final
+{
+public:
+    explicit FrameLock(const QString& path) : _path(path), _file(path) { _file.setStaleLockTime(0); }
+    ~FrameLock()
+    {
+#ifdef Q_OS_WIN
+        if (_handle != INVALID_HANDLE_VALUE) CloseHandle(_handle);
+#endif
+    }
+    bool tryLock()
+    {
+#ifdef Q_OS_WIN
+        const QString native = QDir::toNativeSeparators(_path);
+        _handle = CreateFileW(reinterpret_cast<const wchar_t*>(native.utf16()),
+            GENERIC_WRITE | DELETE, 0, nullptr, CREATE_NEW,
+            FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (_handle != INVALID_HANDLE_VALUE) return true;
+        const DWORD error = GetLastError();
+        if (error == ERROR_SHARING_VIOLATION || error == ERROR_ACCESS_DENIED) return false;
+        // Keep Qt's stale-owner handling for a lock left by an older build,
+        // and use the portable implementation on unsupported filesystems.
+#endif
+        return _file.tryLock(0);
+    }
+private:
+    QString _path;
+    QLockFile _file;
+#ifdef Q_OS_WIN
+    HANDLE _handle = INVALID_HANDLE_VALUE;
+#endif
+};
+} // namespace
+
 class ThumbnailDiskCache::Lease
 {
 public:
     explicit Lease(QString path) : lock(path + QStringLiteral(".lock"))
-    { lock.setStaleLockTime(0); }
-    QLockFile lock;
+    {}
+    FrameLock lock;
 };
 
 QString ThumbnailDiskCache::defaultBaseDirectory()
@@ -122,10 +161,13 @@ bool ThumbnailDiskCache::prepare(Policy& value, QString* error)
     if (!QDir().mkpath(value.baseDirectory)) return fail(QStringLiteral("无法创建缓存位置"));
     value.baseDirectory = QFileInfo(value.baseDirectory).canonicalFilePath();
     if (value.baseDirectory.isEmpty()) return fail(QStringLiteral("无法确认缓存位置"));
+    // The namespace is immutable once marked. Validate ownership before
+    // taking the creator lock, then recheck under the lock on a cold start.
+    const QString root = namespaceDirectory(value);
+    if (ownedRoot(root)) return true;
     QLockFile initialization(QDir(value.baseDirectory).filePath(QStringLiteral(".cgplay-thumbnail-initialize.lock")));
     initialization.setStaleLockTime(0);
     if (!initialization.tryLock(1000)) return fail(QStringLiteral("另一个进程正在准备缓存位置"));
-    const QString root = namespaceDirectory(value);
     if (QFileInfo::exists(root)) {
         if (!ownedRoot(root)) return fail(QStringLiteral("同名目录不属于 CGPlay，未接管或清理"));
         return true;
@@ -161,7 +203,7 @@ std::shared_ptr<ThumbnailDiskCache::Lease> ThumbnailDiskCache::acquire(
             if (auto lease = state().leases.value(path).lock()) return lease;
         }
         auto candidate = std::make_shared<Lease>(path);
-        if (candidate->lock.tryLock(0)) {
+        if (candidate->lock.tryLock()) {
             QMutexLocker locker(&state().mutex);
             state().leases.insert(path, candidate);
             return candidate;
@@ -204,9 +246,8 @@ ThumbnailDiskCache::Statistics ThumbnailDiskCache::maintain(
         if (result.bytes <= target) break;
         if (canceled && canceled()) { result.canceled = true; return result; }
         if (!managedPath(item.path) || isReparse(item.path + QStringLiteral(".lock"))) continue;
-        QLockFile lease(item.path + QStringLiteral(".lock"));
-        lease.setStaleLockTime(0);
-        if (!lease.tryLock(0)) { ++result.activeFiles; continue; }
+        FrameLock lease(item.path + QStringLiteral(".lock"));
+        if (!lease.tryLock()) { ++result.activeFiles; continue; }
         // A hit may have occurred after enumeration. Skip it until the next
         // sweep rather than evicting an entry that just became most-recent.
         const QFileInfo current(item.path);

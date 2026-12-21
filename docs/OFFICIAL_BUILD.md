@@ -1,12 +1,18 @@
 # Windows source build
 
-The 1.0.9 build layout is Windows x64, Visual Studio 2022, the matched Qt 6.11.3 MSVC kit, C++20, Release configuration, and `CGPLAY_USE_TLRENDER=ON`. The application source is published separately from the dependencies and bundled runtime files.
+The 1.0.9.01 build layout is Windows x64, Visual Studio 2022, the matched Qt 6.11.3 MSVC kit, C++20, Release configuration, and `CGPLAY_USE_TLRENDER=ON`. The application source is published separately from the dependencies and bundled runtime files.
 
 ## Current reproducibility status
 
 **An independent clean-machine rebuild of this source release has not been verified.** The 1.0.8 engine pair is tlRender `0.27.1` at `0a413e542c54bd5ce89f0b782b00e00982f20e1d` and feather-tk `0.19.0` at `51d9c3d06b608a4a9bd0a0eec54bbf6814699a71`. Complete source contents were checked against the pinned Git trees. The [native build recipe](../tools/deps/README.md) preserves the compatibility patch and required image/color header ordering. Local builds and targeted player/color checks do not imply a clean-machine or bit-for-bit rebuild. Historical ZIP-derived snapshots remain identified by their actual content hashes, rather than invented upstream commits; they are not the selected new engine sources.
 
 The instructions below describe how to configure the project **when compatible, already-built dependencies are available**. A successful CMake configure does not establish that the source can reproduce the official installer. Dependency maintenance candidates are built in separate E-drive prefixes. Only combinations that pass consumer rebuilds and runtime checks may be selected; independent machine and CI verification remain separate requirements.
+
+## 3D shot inspection
+
+The Windows x64 release enables the local scene readers. Set CGPLAY_SHOT_SDK to a prefix containing include/Alembic/AbcGeom/All.h, include/ufbx.h, lib/Alembic.lib and lib/ufbx.lib. The prebuilt dependencies for this release are [Alembic 1.8.9](https://github.com/alembic/alembic/tree/00bca1fc6e2e5a077ba76a2fb29f533b3098274d) with Ogawa and [ufbx 0.25.0](https://github.com/ufbx/ufbx/tree/29903ab594e6c569e41ec1bf683aff23a5356116). Use a compatible MSVC x64 Release runtime and the same Imath version as the player. Confirm that the CMake configure log reports CGPlay shot support enabled. Without that prefix the optional readers can be disabled at configure time.
+
+The installer includes the corresponding reader notices in the licenses directory. The shot inspector needs OpenGL 3.3. See the [shot tools guide](SHOT_TOOLS_1.0.9.01.md) for the supported geometry, time and camera conventions.
 
 ## Prerequisites
 
@@ -46,7 +52,7 @@ The preset reads `CGPLAY_DEPENDENCY_PREFIX`, `QT_ROOT`, `TLRENDER_SOURCE_DIR`, `
 
 Use `CGPLAY_REQUIRE_RUNTIME=OFF` for source development without bundled binaries. This skips missing FFmpeg/Codex deployment with a warning; it does not provide those features at runtime. `CGPLAY_REQUIRE_RUNTIME=ON` remains the release preset default and requires the following files before configuration:
 
-Full 1.0.9 builds also require `CGPLAY_RECORDING_RUNTIME_DIR` to point to the separately built private recorder directory, containing `CGPlayRecorder.exe` and `runtime-manifest.json`. Set `CGPLAY_REQUIRE_RECORDING_RUNTIME=OFF` explicitly for development without this optional feature; a missing recorder is not a complete recording-enabled release. `CGPLAY_PYTHON_RUNTIME_DIR` can select an explicitly verified embedded Python directory for deployment, instead of using a previously staged package. Both paths accept environment variables or `-D` values and never cause OBS DLLs to be loaded into the player's Qt process.
+Full 1.0.9.01 builds also require `CGPLAY_RECORDING_RUNTIME_DIR` to point to the separately built private recorder directory, containing `CGPlayRecorder.exe` and `runtime-manifest.json`. Set `CGPLAY_REQUIRE_RECORDING_RUNTIME=OFF` explicitly for development without this optional feature; a missing recorder is not a complete recording-enabled release. `CGPLAY_PYTHON_RUNTIME_DIR` can select an explicitly verified embedded Python directory for deployment, instead of using a previously staged package. Both paths accept environment variables or `-D` values and never cause OBS DLLs to be loaded into the player's Qt process.
 
 ```text
 build_win_full/runtime/ffmpeg/ffmpeg.exe
@@ -86,7 +92,7 @@ Qt deployment is a separate step:
 & "$env:QT_ROOT/bin/windeployqt.exe" build_win_full/bin/Release/CGPlayQuickLook.exe --no-translations
 ```
 
-Run `tools/validate_package_payload.ps1 -AppRoot <staged-directory> -PackageMode full` on the staged installation tree. The retired workbench plugin is excluded from 1.0.9.
+Run `tools/validate_package_payload.ps1 -AppRoot <staged-directory> -PackageMode full` on the staged installation tree. The retired workbench plugin is excluded from 1.0.9.01.
 
 An installer also needs the complete Python runtime, export/subtitle dependencies, FFmpeg/Codex runtimes, the recorder, third-party licenses and the package validation described in `INSTALLER_BUILD.md`. Packaging defaults derive from the selected project; pass the exact qualified runtime paths when producing a release. The application source tree does not contain those runtime binaries and a source-only build is not a ready-to-distribute installer.
 

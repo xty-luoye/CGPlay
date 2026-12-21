@@ -5,6 +5,7 @@
 #include <QListWidget>
 #include <QTabBar>
 #include <QGridLayout>
+#include <algorithm>
 
 namespace cgplay {
 namespace {
@@ -24,11 +25,16 @@ public:
         heading->setStyleSheet(QStringLiteral("font-size:20px;font-weight:600;"));
         header->addWidget(heading);
         header->addStretch();
+        _matches = new QLabel(dialog);
+        _matches->setObjectName(QStringLiteral("SettingsMatchCount"));
+        _matches->setAccessibleName(QStringLiteral("匹配结果数量"));
+        _matches->hide();
+        header->addWidget(_matches);
         _search = new QLineEdit(dialog);
         _search->setObjectName(QStringLiteral("SettingsSearchEdit"));
         _search->setPlaceholderText(QStringLiteral("搜索设置或功能…  Ctrl+F"));
         _search->setAccessibleName(QStringLiteral("搜索设置或功能"));
-        _search->setToolTip(QStringLiteral("按名称或命令 ID 查找；Enter 定位，Esc 清空。不会搜索密钥和输入内容。"));
+        _search->setToolTip(QStringLiteral("名称、别名或命令 ID 均可查找。Enter 定位，Esc 清空。"));
         _search->setClearButtonEnabled(true);
         _search->setMinimumSize(260, 34);
         header->addWidget(_search, 1);
@@ -157,6 +163,11 @@ private:
         QString terms = _pages->tabText(page) + QLatin1Char(' ') + text;
         for (auto* parent = target->parentWidget(); parent && parent != _pages; parent = parent->parentWidget())
             if (auto* group = qobject_cast<QGroupBox*>(parent)) terms += QLatin1Char(' ') + group->title();
+        terms += QLatin1Char(' ') + target->property("cgplay.settingsAliases").toString();
+        if (text.contains(QStringLiteral("快捷键"))) terms += QStringLiteral(" 热键 shortcut");
+        if (text.contains(QStringLiteral("缓存"))) terms += QStringLiteral(" cache");
+        if (text.contains(QStringLiteral("主题"))) terms += QStringLiteral(" 外观 皮肤 theme");
+        if (text.contains(QStringLiteral("音量"))) terms += QStringLiteral(" 声音 volume");
         _index.push_back({page, text, terms, target});
     }
     void selectCategory(int index)
@@ -166,7 +177,7 @@ private:
         _categories->setCurrentRow(index);
         _title->setText(_pages->tabText(index));
         const QStringList descriptions{
-            QStringLiteral("管理界面面板、色彩入口与软件维护。"),
+            QStringLiteral("打开常用工具，管理界面面板、色彩与软件维护。"),
             QStringLiteral("调整主题、颜色和控件外观；拖动滑块后松开应用。"),
             QStringLiteral("保存工作区布局，导入或导出自定义配置。"),
             QStringLiteral("点击录入快捷键，完成后保存；清空可取消该命令的快捷键。"),
@@ -182,12 +193,26 @@ private:
     void updateResults()
     {
         _results->clear();
-        const auto words = _search->text().simplified().split(QLatin1Char(' '), Qt::SkipEmptyParts);
+        const QString query = _search->text().simplified();
+        const auto words = query.split(QLatin1Char(' '), Qt::SkipEmptyParts);
+        QVector<QPair<int,int>> hits;
         for (int i = 0; !words.isEmpty() && i < _index.size(); ++i) {
             const auto& entry = _index[i];
-            bool matches = entry.target;
-            for (const auto& word : words) matches = matches && entry.terms.contains(word, Qt::CaseInsensitive);
-            if (!matches) continue;
+            if (!entry.target) continue;
+            int score = entry.text.compare(query,Qt::CaseInsensitive)==0 ? 1000 :
+                entry.text.startsWith(query,Qt::CaseInsensitive) ? 100 : 0;
+            for (const auto& word : words) {
+                if (!entry.terms.contains(word,Qt::CaseInsensitive)) { score=-1;break; }
+                if (entry.text.contains(word,Qt::CaseInsensitive)) score+=10;
+            }
+            if (score>=0) hits.push_back({score,i});
+        }
+        std::stable_sort(hits.begin(),hits.end(),[](auto a,auto b){return a.first>b.first;});
+        _matches->setText(QStringLiteral("%1 项").arg(hits.size()));
+        _matches->setVisible(!words.isEmpty());
+        for (const auto& hit : hits) {
+            const int i = hit.second;
+            const auto& entry = _index[i];
             auto* item = new QListWidgetItem(_pages->tabText(entry.page) + QStringLiteral("  ›  ") + entry.text, _results);
             item->setData(Qt::UserRole, entry.page);
             item->setData(Qt::UserRole + 1, i);
@@ -228,6 +253,7 @@ private:
     QListWidget* _results = nullptr;
     QListWidget* _categories = nullptr;
     QLabel* _empty = nullptr;
+    QLabel* _matches = nullptr;
     QLabel* _title = nullptr;
     QLabel* _description = nullptr;
     QVector<Entry> _index;
@@ -331,6 +357,24 @@ void MainWindow::_installSettingsWidgets(ReviewPanel* panel)
     QVBoxLayout* generalLayout = nullptr;
     auto* generalTab = makeSettingsPage(&generalContent, &generalLayout);
 
+    auto* shortcuts = new QGroupBox(QStringLiteral("常用工具"),generalContent);
+    auto* shortcutRow = new QHBoxLayout(shortcuts);
+    const auto linkTool = [this,shortcuts,shortcutRow](const char* target,const QString& text,const QString& aliases) {
+        auto* action=findChild<QAction*>(QString::fromLatin1(target));
+        if (!action) return;
+        auto* tool=new QPushButton(text,shortcuts);
+        tool->setObjectName(QStringLiteral("SettingsLink")+QString::fromLatin1(target));
+        tool->setProperty("cgplay.settingsAliases",aliases);
+        tool->setToolTip(action->toolTip());
+        tool->setMinimumHeight(34);
+        connect(tool,&QPushButton::clicked,action,&QAction::trigger);
+        shortcutRow->addWidget(tool);
+    };
+    linkTool("OpenShotWorkspace",QStringLiteral("三维镜头检查…"),QStringLiteral("ABC Alembic FBX OBJ 模型 相机 动画 运动轨迹 对位 出框 MOV cgshot"));
+    linkTool("OpenInspirationBoard",QStringLiteral("灵感板…"),QStringLiteral("色卡 取色 拼图 素材 海报 HTML"));
+    linkTool("OpenPlaybackNotebook",QStringLiteral("字幕与时间笔记…"),QStringLiteral("字幕搜索 时间戳 学习 SRT ASS SSA VTT"));
+    generalLayout->addWidget(shortcuts);
+
     auto* panelGroup = new QGroupBox(QStringLiteral("界面面板"), generalContent);
     auto* panelLayout = new QVBoxLayout(panelGroup);
     auto* playlistVisible = new QCheckBox(QStringLiteral("显示播放列表"), panelGroup);
@@ -379,6 +423,8 @@ void MainWindow::_installSettingsWidgets(ReviewPanel* panel)
     auto* displayGroup = new QGroupBox(QStringLiteral("显示与布局"), generalContent);
     auto* displayLayout = new QVBoxLayout(displayGroup);
     auto* ocioButton = new QPushButton(QStringLiteral("LUT / OCIO 色彩设置"), displayGroup);
+    ocioButton->setObjectName(QStringLiteral("SettingsOcio"));
+    ocioButton->setProperty("cgplay.settingsAliases",QStringLiteral("色彩空间 颜色管理 ACES 显示变换 输入空间 Gamma 伽马 曝光 EV"));
     auto* resetLayoutButton = new QPushButton(QStringLiteral("恢复默认面板布局"), displayGroup);
     auto* updateButton = new QPushButton(QStringLiteral("检查版本更新"), displayGroup);
     auto* componentButton = new QPushButton(QStringLiteral("检查缺失组件"), displayGroup);
@@ -2170,6 +2216,7 @@ void MainWindow::_installSettingsWidgets(ReviewPanel* panel)
     audioForm->addRow(QStringLiteral("输出设备"), audioDevice);
     auto* bitrateUnitCombo = new QComboBox(audioGroup);
     bitrateUnitCombo->setObjectName(QStringLiteral("SettingsBitrateUnit"));
+    bitrateUnitCombo->setProperty("cgplay.settingsAliases",QStringLiteral("码流 比特率 bitrate kbps mbps"));
     bitrateUnitCombo->setToolTip(QStringLiteral("选择播放器底部状态栏的码率单位；自动会根据数值选择 Mbps 或 kbps。"));
     bitrateUnitCombo->addItem(QStringLiteral("自动（推荐）"), QStringLiteral("auto"));
     bitrateUnitCombo->addItem(QStringLiteral("Mbps"), QStringLiteral("mbps"));

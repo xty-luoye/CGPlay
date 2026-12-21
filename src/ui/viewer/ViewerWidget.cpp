@@ -1,5 +1,6 @@
 #include "playback/api/Timecode.h"
 #include "ViewerWidget.h"
+#include "ReviewInspector.h"
 #include "../../common/theme/ReviewStyle.h"
 #include <QLineEdit>
 #include <QDoubleValidator>
@@ -175,6 +176,11 @@ struct ViewerWidget::Private
     QToolButton* transform = nullptr;
     QToolButton* zoomMenu = nullptr;
     QLineEdit* exposure = nullptr;
+    QToolButton* channels = nullptr;
+    QToolButton* passes = nullptr;
+    QLabel* exposureIcon = nullptr;
+    QLabel* exposureLabel = nullptr;
+    std::unique_ptr<ReviewInspector> inspector;
     QString mediaName;
     QString transformText;
     void refreshLabels()
@@ -185,7 +191,9 @@ struct ViewerWidget::Private
             shotLabel->setText(title);
             shotLabel->setToolTip(mediaName.toHtmlEscaped());
         }
-        const int room = qMax(60,qMin(362,footer->width()-303));
+        const int occupied = 311 + (passes && !passes->isHidden() ? 147 : 0) +
+            (channels && !channels->isHidden() ? 73 : 0);
+        const int room = qBound(60, footer->width() - occupied, 362);
         transform->setFixedWidth(qMin(room,transform->fontMetrics().horizontalAdvance(transformText)+24));
         transform->setText(transform->fontMetrics().elidedText(transformText,Qt::ElideMiddle,room-16));
         transform->setToolTip(transformText+QStringLiteral("  ·  打开色彩设置"));
@@ -218,6 +226,8 @@ struct ViewerWidget::Private
     bool autoFit = true;
     bool timecodeVisible = false;
     bool alphaChannelVisible = false;
+    int previewBlend = -1;
+    ReviewInspector::Matte previewBackground = ReviewInspector::Matte::Black;
     bool invalidated = false;
     bool overlayRepaintQueued = false;
     QRect lastViewportSignalRect;
@@ -246,6 +256,7 @@ ViewerWidget::ViewerWidget(
     _setupUI();
     _applyRuntimeTheme();
     _setupViewport();
+    if (_p->playback && _p->playback->player()) _p->inspector->bind(_p->playback->player());
     _connectPlayback();
     _applyOcioOptions();
 
@@ -327,6 +338,8 @@ void ViewerWidget::_applyRuntimeTheme()
     applyStyle(_p->shotLabel,QStringLiteral("QLabel{color:%1;background:transparent;font:600 16px 'Segoe UI';}").arg(text.name()));
     applyStyle(_p->format,QStringLiteral("QLabel{color:%1;background:transparent;border:1px solid %2;border-radius:5px;"
             "font:600 12px 'Segoe UI';padding:0 6px;}").arg(review::secondary().name(),border.name()));
+    if (_p->exposureIcon) _p->exposureIcon->setPixmap(
+        review::icon(review::Glyph::Exposure).pixmap(QSize(17,17),devicePixelRatioF()));
     _p->fullscreenButton->setIcon(review::icon(review::Glyph::Expand));
     _p->moreButton->setIcon(review::icon(review::Glyph::More));
     _p->showNotes->setIcon(review::icon(_p->showNotes->isChecked()?review::Glyph::Eye:review::Glyph::HideEye));
@@ -630,6 +643,15 @@ void ViewerWidget::_setupUI()
     _p->status->setTextFormat(Qt::RichText);
     _p->status->setObjectName(QStringLiteral("ViewerReviewState"));
     strip->addWidget(_p->status);
+    _p->channels = _makeTextButton(_p->footer, QStringLiteral("RGB"), QStringLiteral("查看通道"));
+    _p->channels->setObjectName(QStringLiteral("ViewerChannels"));
+    strip->addWidget(_p->channels);
+    _p->passes = _makeTextButton(_p->footer, {}, QStringLiteral("图层与灯光"));
+    _p->passes->setObjectName(QStringLiteral("ViewerLayers"));
+    strip->addWidget(_p->passes);
+    _p->inspector = std::make_unique<ReviewInspector>(this, _p->ocio.get(), _p->channels, _p->passes);
+    moreMenu->addSeparator();
+    _p->inspector->addMenus(moreMenu);
     strip->addStretch();
     _p->transform=_makeTextButton(_p->footer,{},QStringLiteral("色彩管理"));
     _p->transform->setObjectName(QStringLiteral("ViewerColorSpace"));
@@ -637,10 +659,10 @@ void ViewerWidget::_setupUI()
     _p->transform->setEnabled(bool(_p->ocio));
     connect(_p->transform,&QToolButton::clicked,_p->lutButton,&QToolButton::click);
     strip->addWidget(_p->transform);
-    auto* exposureIcon=new QLabel(_p->footer);
+    auto* exposureIcon = _p->exposureIcon = new QLabel(_p->footer);
     exposureIcon->setPixmap(review::icon(review::Glyph::Exposure).pixmap(QSize(17,17),devicePixelRatioF()));
     strip->addWidget(exposureIcon);
-    auto* exposureLabel=new QLabel(QStringLiteral("曝光"),_p->footer);
+    auto* exposureLabel = _p->exposureLabel = new QLabel(QStringLiteral("曝光"), _p->footer);
     exposureLabel->setObjectName(QStringLiteral("ViewerExposureLabel"));
     strip->addWidget(exposureLabel);
     _p->exposure=new QLineEdit(QStringLiteral("0.00"),_p->footer);
@@ -701,7 +723,13 @@ void ViewerWidget::_updateResponsiveChrome()
     _p->format->setVisible(!_p->format->text().isEmpty() && w>=530);
     _p->shotLabel->setFixedWidth(qMax(20,qMin(qMax(32,w-(compact?271:526)),
         _p->shotLabel->fontMetrics().horizontalAdvance(_p->shotLabel->text())+7)));
-    _p->transform->setVisible(w>=460);
+    _p->inspector->sync();
+    const bool layered = !_p->passes->isHidden();
+    _p->channels->setVisible(w >= 265);
+    _p->status->setVisible(w >= (layered ? 510 : 355));
+    _p->exposureLabel->setVisible(w >= (layered ? 510 : 355));
+    _p->exposureIcon->setVisible(w >= (layered ? 465 : 310));
+    _p->transform->setVisible(w >= (layered ? 642 : 505));
     _p->refreshLabels();
     _p->toolbar->layout()->activate();
 }
@@ -800,6 +828,7 @@ void ViewerWidget::_connectPlayback()
             }
 
             _p->viewport->setPlayer(player);
+            _p->inspector->bind(player);
             _p->viewport->setFrameView(true);
             _p->autoFit = true;
 
@@ -896,6 +925,13 @@ void ViewerWidget::_applyOcioOptions()
         _p->transformText=_p->ocio->isEnabled()
             ? QStringLiteral("输入   %1    →    显示   %2").arg(input,display)
             : QStringLiteral("原始色彩    ·    OCIO 关闭");
+        if (_p->inspector->bypassColor()) {
+            _p->transformText = _p->inspector->dataLayer()
+                ? QStringLiteral("数据层   ·   原始数值") : QStringLiteral("Alpha   ·   原始数值");
+        } else if (_p->ocio->isEnabled() && !_p->ocio->currentView().isEmpty()) {
+            _p->transformText += QStringLiteral("   ·   ") + _p->ocio->currentView();
+        }
+        _p->exposure->setEnabled(!_p->inspector->bypassColor());
         const QSignalBlocker blocked(_p->exposure);
         _p->exposure->setText(QString::number(_p->ocio->exposure(),'f',2));
         _p->refreshLabels();
@@ -906,12 +942,14 @@ void ViewerWidget::_applyOcioOptions()
     }
 
     if (_p->viewport && _p->ocio) {
-        _p->viewport->setOCIOOptions(_p->ocio->currentOptions());
+        auto options = _p->ocio->currentOptions();
+        if (_p->inspector->bypassColor()) options.enabled = false;
+        _p->viewport->setOCIOOptions(options);
     }
 
     if (_p->viewport) {
         tl::DisplayOptions displayOptions;
-        if (_p->ocio) {
+        if (_p->ocio && !_p->inspector->bypassColor()) {
             const auto snapshot = _p->ocio->exportColorSnapshot();
             const float gain = std::exp2(snapshot.exposure);
             displayOptions.color.enabled = snapshot.exposure != 0.F;
@@ -920,9 +958,37 @@ void ViewerWidget::_applyOcioOptions()
             // tlRender inverts this value when uploading the gamma uniform.
             displayOptions.levels.gamma = snapshot.gamma;
         }
-        displayOptions.channels = _p->alphaChannelVisible
-            ? ftk::ChannelDisplay::Alpha
-            : ftk::ChannelDisplay::Color;
+        displayOptions.channels = _p->inspector->channel();
+        // OpenEXR stores associated RGB. The viewport also composites its
+        // display buffer. Multiplying again would darken soft matte edges.
+        using Matte = ReviewInspector::Matte;
+        const auto matte = _p->inspector->matte();
+        const bool color = displayOptions.channels == ftk::ChannelDisplay::Color;
+        const bool alpha = displayOptions.channels == ftk::ChannelDisplay::Alpha;
+        const bool opaque = (!color && !alpha) || matte == Matte::Opaque ||
+            (color && _p->inspector->dataLayer());
+        const int blend = opaque ? int(ftk::AlphaBlend::None) : alpha || _p->inspector->isExr()
+            ? int(ftk::AlphaBlend::Premultiplied) : -1;
+        if (blend != _p->previewBlend) {
+            _p->previewBlend = blend;
+            std::vector<ftk::ImageOptions> images;
+            if (blend >= 0) {
+                ftk::ImageOptions image;
+                image.alphaBlend = static_cast<ftk::AlphaBlend>(blend);
+                images = { image, image };
+            }
+            _p->viewport->setImageOptions(images);
+        }
+        if (matte != _p->previewBackground) {
+            _p->previewBackground = matte;
+            tl::BackgroundOptions background;
+            if (matte == Matte::Checkers) {
+                background.type = tl::Background::Checkers;
+                background.checkersSize = ftk::Size2I(18,18);
+                background.checkersColor = {ftk::Color4F(.2f,.2f,.2f),ftk::Color4F(.66f,.66f,.66f)};
+            } else if (matte == Matte::White) background.solidColor = ftk::Color4F(1.f,1.f,1.f);
+            _p->viewport->setBackgroundOptions(background);
+        }
         _p->viewport->setDisplayOptions({ displayOptions, displayOptions });
     }
 }
@@ -973,6 +1039,7 @@ void ViewerWidget::clearMedia()
         _p->viewport->setFrameView(true);
         _p->viewport->setVisible(true);
     }
+    _p->inspector->bind({});
     _mediaW = 1920;
     _mediaH = 1080;
     if (_p->shotLabel) {
@@ -1069,15 +1136,38 @@ void ViewerWidget::setTimecodeVisible(bool visible)
     _refreshOverlayGeometry();
 }
 
+void ViewerWidget::addInspectionMenus(QMenu* menu)
+{
+    _p->inspector->addMenus(menu);
+}
+
+QString ViewerWidget::inspectionLabel() const
+{
+    const auto layer = _p->inspector->isExr() && !_p->passes->accessibleName().isEmpty()
+        ? _p->passes->accessibleName() + QStringLiteral("   ·   ") : QString();
+    return layer + _p->channels->text() + QStringLiteral("   ·   ") + _p->transformText;
+}
+
 void ViewerWidget::setAlphaChannelVisible(bool visible)
 {
+    // The plugin mirrors alphaChannelChanged into its own toggled signal.
+    // An unchecked echo when switching A to R/G/B must not wipe that choice.
+    if (!visible && _p->inspector->channel() != ftk::ChannelDisplay::Alpha) return;
+    _p->inspector->setChannel(visible ? ftk::ChannelDisplay::Alpha : ftk::ChannelDisplay::Color);
+}
+
+void ViewerWidget::_inspectionChanged()
+{
+    const bool visible = _p->inspector->channel() == ftk::ChannelDisplay::Alpha;
+    const bool changed = visible != _p->alphaChannelVisible;
     _p->alphaChannelVisible = visible;
     if (_p->alphaButton && _p->alphaButton->isChecked() != visible) {
         const QSignalBlocker blocker(_p->alphaButton);
         _p->alphaButton->setChecked(visible);
     }
     _applyOcioOptions();
-    Q_EMIT alphaChannelChanged(visible);
+    _updateResponsiveChrome();
+    if (changed) Q_EMIT alphaChannelChanged(visible);
 }
 
 void ViewerWidget::toggleAlphaChannel()

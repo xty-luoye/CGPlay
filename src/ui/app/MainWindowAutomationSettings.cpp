@@ -531,6 +531,52 @@ QJsonArray MainWindow::_runSettingsSmokeChecks()
             if (searchResults->item(row)->data(Qt::UserRole).toInt() == page) return row;
         return -1;
     };
+    auto* matchCount=dialog->findChild<QLabel*>("SettingsMatchCount");
+    const QList<QPair<QString,QString>> aliases{
+        {"bitrate","SettingsBitrateUnit"},{QStringLiteral("比特率"),"SettingsBitrateUnit"},
+        {QStringLiteral("色彩空间"),"SettingsOcio"},
+        {"SRT","SettingsLinkOpenPlaybackNotebook"},{"HTML","SettingsLinkOpenInspirationBoard"},
+#ifdef CGPLAY_SHOT_IO
+        {"FBX","SettingsLinkOpenShotWorkspace"},
+#endif
+    };
+    bool ranked=true;
+    QJsonArray resolved;
+    for (const auto& test:aliases) {
+        search->setText(test.first);
+        const auto* item=searchResults->item(0);
+        const auto name=item ? item->data(Qt::UserRole+2).toString() : QString();
+        ranked = ranked && matchCount && matchCount->isVisible() &&
+            matchCount->text().startsWith(QString::number(searchResults->count())) && name==test.second;
+        resolved.append(QJsonObject{{"query",test.first},{"target",name}});
+    }
+    search->setText(QStringLiteral("码率单位"));
+    const bool exact=searchResults->count()>0 && searchResults->item(0)->text().endsWith(QStringLiteral("码率单位"));
+    search->clear();
+    add(QStringLiteral("Settings ranked aliases, counts and tool links"),ranked && exact &&
+        matchCount && matchCount->isHidden(),{{"targets",resolved},{"exact",exact}});
+    const QList<QPair<QString,QString>> tools{
+        {"SettingsLinkOpenInspirationBoard","InspirationBoard"},
+        {"SettingsLinkOpenPlaybackNotebook","PlaybackNotebook"},
+#ifdef CGPLAY_SHOT_IO
+        {"SettingsLinkOpenShotWorkspace","ShotWorkspace"},
+#endif
+    };
+    bool toolsReady=true;
+    QJsonArray reached;
+    for (const auto& tool : tools) {
+        auto* link=dialog->findChild<QPushButton*>(tool.first);
+        if (link) link->click();
+        settleSettings(80);
+        auto* window=findChild<QDialog*>(tool.second);
+        const bool activated=link && link->isEnabled() && window && window->isVisible() &&
+            window->testAttribute(Qt::WA_DontShowOnScreen);
+        toolsReady=toolsReady && activated;
+        reached.append(QJsonObject{{"control",tool.first},{"opened",activated}});
+        if (window) window->close();
+        settleSettings();
+    }
+    add(QStringLiteral("Settings tool links open their own background windows"),toolsReady,{{"tools",reached}});
     bool searchPassed = true;
     QJsonArray queries;
     const QList<QPair<QString, int>> searchCases{

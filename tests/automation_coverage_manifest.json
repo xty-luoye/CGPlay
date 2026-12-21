@@ -223,6 +223,8 @@
     "annotation.responsiveToolbar": "playback-interaction:Review toolbar controls stay reachable across splitter widths; test_annotation_responsive.py",
     "settings.thumbnailDiskCache": "player-smoke:Settings disk thumbnail location quota usage and clear; test_thumbnail_disk_cache.py:real quota/LRU, leases, unknown namespace, junction, source preservation, actual controls and close",
     "playlist.otioReadiness": "test_playlist_async_contract.py:pending and failed rows preserve existing output; real OTIO duration/rate; unknown FPS persistence and confirmed metadata supersedes older probe",
+    "timeline.hevcThumbnails": "tests/test_thumbnail_video_performance.py:test_8k30_10bit_hevc_batch_and_poster_fall_back_once; playback-interaction:HEVC output follows playback after holding a distant frame",
+    "timeline.inOutPlayback": "tests/run_in_out_regression.py; in-out:reverse late tick at head, forward late tick at tail, change direction, toggle, edit and clear, stepping and endpoint navigation release the range",
     "timeline.inOutVisibility": "tests/run_in_out_regression.py; in-out:values visible for subpixel range; timeline screenshot; cleared label; close clears values",
     "settings.lifecycle": "player-smoke:Settings lazy construction and local theme+Settings reuse and close cleanup",
     "settings.pages": "player-smoke:Settings all pages and captures+Settings shared command choices",
@@ -280,6 +282,162 @@
       "/": "Review panel close restore focus Escape and slash search",
       "Escape": "Review panel close restore focus Escape and slash search",
       "Enter": "Review replies preserve the parent and support undo redo"
+    }
+  },
+  "inspectionWorkspace": {
+    "unit": "tests/test_review_inspection.py",
+    "native": "src/ui/app/MainWindowAutomationPlayback.cpp",
+    "group": "playback-interaction",
+    "environment": [
+      "CGPLAY_INSPECTION_FIXTURES",
+      "CGPLAY_SMOKE_EVIDENCE_DIR"
+    ],
+    "isolation": "--automation-background --automation-settings-namespace with a new namespace. Abort on any visible platform window.",
+    "areas": {
+      "shot": {
+        "controls": "OpenShotWorkspace ShotModel ShotCameraFile ShotMovie ShotCamera ShotGate ShotCompare ShotBlend ShotSafe ShotWire ShotCenter ShotOffset ShotTimeline ShotFrame ShotRate ShotPlay ShotPrevious ShotNext ShotAnchor ShotOutside ShotScan ShotMeshFilter ShotFindings ShotCsv ShotOpenModel ShotOpenCamera ShotOpenMovie ShotTrajectory ShotOptions ShotSaveSetup ShotLoadSetup ShotSaveStill ShotSceneTime ShotUnits ShotUnits0 ShotUnits1 ShotUnits2 ShotUnits3 ShotUnits4 ShotUnits5 ShotUnits6 ShotCanvas",
+        "checks": [
+          "Shot abc",
+          "Shot fbx",
+          "Shot skin",
+          "Shot obj",
+          "Shot separate",
+          "Shot vertical",
+          "Shot anchor",
+          "Shot paired",
+          "Shot overlay",
+          "Shot wipe",
+          "Shot offset",
+          "Shot out_of_range",
+          "Shot end",
+          "Shot outside",
+          "Shot restores camera comparison after reviewing outside",
+          "Shot scan",
+          "Shot 48 samples include start, paired time and 17 fully outside at end",
+          "Shot first_clip",
+          "Shot object filter detects no matches and clears stale data",
+          "Shot cancellation releases model reader",
+          "Shot wire",
+          "Shot playback advances and pause holds",
+          "Shot free",
+          "Shot malformed archive keeps the previous model",
+          "Shot tools preserve main timeline",
+          "Open 3D inspector from File menu",
+          "Wipe responds to a drag over the image",
+          "Shot wipe position and safety guides redraw",
+          "Shot plate_only",
+          "Shot sample rate keeps real duration",
+          "Shot trajectory",
+          "Shot path_overlay",
+          "Export viewport and frame legend to PNG",
+          "Reject empty camera selection without losing pose",
+          "Three source pickers, detach and reload",
+          "Main viewer drop loads MOV then external camera and geometry",
+          "3D inspector drop loads MOV then geometry and external camera",
+          "Dense static mesh survives scrub burst with latest MOV frame",
+          "Save portable camera and plate setup",
+          "External camera timeline and scale choices update projection",
+          "Relocate setup with external camera, MOV offset and wipe",
+          "Broken or nonlocal setup keeps the previous comparison",
+          "Shot reopened",
+          "3D local Space Left Right Home End preserve player position"
+        ],
+        "localShortcuts": {
+          "Space Left Right Home End": "3D local Space Left Right Home End preserve player position"
+        }
+      },
+      "color": {
+        "controls": "ViewChannelMenu ChannelRGB ChannelR ChannelG ChannelB ChannelA ViewLayersMenu LayerSearch LayerMix LayerMain LayerPrev LayerNext LayerList MixLayer MixSolo MixEV MixReset ViewTransformMenu ViewTransformChoice ViewResetGrade ViewMatteMenu MatteBlack MatteWhite MatteCheckers MatteOpaque LayerFilter MixPin MixCompare MixWipe MixLoad MixSave MixExport ViewTransformChoice0 ViewTransformChoice1 ViewTransformChoice2",
+        "checks": [
+          "Open RGBA floating point reference",
+          "Native grayscale ChannelR",
+          "Native grayscale ChannelG",
+          "Native grayscale ChannelB",
+          "Native grayscale ChannelA",
+          "Restore RGB after channel inspection",
+          "Multi-layer EXR offers real passes",
+          "Filter and isolate key light",
+          "Empty filter leaves layer untouched",
+          "Data layer bypass preserves color preference",
+          "Resume the chosen RGB background after viewing data",
+          "Restore main layer after browsing",
+          "Additive lighting preserves HDR before display",
+          "Solo and one stop gain in scene linear",
+          "Reset exact additive preview",
+          "OCIO quick switch validates complete transform",
+          "Reset display grade",
+          "Movie clears EXR passes",
+          "EXR associated RGB and white background preserve alpha",
+          "Checker remains visible through matte",
+          "Single channel ignores background and raw RGB can suppress alpha",
+          "New media clears transient background",
+          "Disable all passes and recover mix",
+          "Float32 light passes preserve linear energy",
+          "Freeze light A and wipe over current mix B",
+          "Export displayed mix without reference or badges",
+          "Reject unmatched light names without partial changes",
+          "Restore half precision recipe on float32 by layer name",
+          "Display and view submenus keep a valid OCIO route"
+        ]
+      },
+      "scope": {
+        "controls": "ViewFrameScope ScopeMode ScopeRGB ScopePin ScopeClear ScopeRefresh ScopeStats ScopeWaveform FrameInspectionCanvas ScopeHeader",
+        "checks": [
+          "Pin and wipe between two different frames",
+          "Show difference heatmap",
+          "Release reference pixels",
+          "Display sampler and luminance warning",
+          "Refresh scope in place with pinned reference"
+        ]
+      },
+      "ocio": {
+        "controls": "ocioEnabled ocioInput ocioDisplay ocioView ocioExposure ocioGamma ocioResetGrade ocioBrowse ocioBuiltin ocioConfigPath",
+        "checks": [
+          "OCIO preserves supported view and uses substring search",
+          "OCIO invalid input keeps dialog open",
+          "OCIO missing configuration shows error",
+          "OCIO cancel retains published transform",
+          "OCIO off allows independent exposure gamma and reset",
+          "OCIO off applies display grade without changing the color space",
+          "OCIO builtin recovers all controls before applying",
+          "Apply valid builtin color transform transaction"
+        ]
+      },
+      "tools": {
+        "controls": "OpenPlaybackNotebook ReplayMenu Replay5 Replay10 Replay30 SleepPause15 SleepPause30 SleepPause60 SleepPauseCancel NotebookSearch NotebookLines NotebookLoad NotebookReload NotebookNote NotebookAdd NotebookExport NotebookRemove OpenInspirationBoard BoardCapture BoardImport BoardCards BoardUp BoardDown BoardDelete BoardRestore BoardCaption BoardSave BoardPng BoardHtml BoardColor0 BoardColor1 BoardColor2 BoardColor3 BoardColor4",
+        "checks": [
+          "Notebook available from playback bar and menu",
+          "Local SRT loads without translation",
+          "Subtitle keywords jump to exact 1.375 s frame",
+          "Timestamped notes and UTF8 export",
+          "Remove selected note only",
+          "Remaining duration follows 2x",
+          "Replay seeks back five seconds and resumes",
+          "Set sleep timer 15 min",
+          "Set sleep timer 30 min",
+          "Set sleep timer 60 min",
+          "Cancel sleep timer preserves playback",
+          "Sleep deadline pauses player",
+          "No subtitles or notes leak across media",
+          "Capture current movie frame and compute color palette",
+          "Collect a second clip without losing the first",
+          "Recover notes when revisiting media",
+          "Add standalone local image",
+          "Reorder and restore removed cards",
+          "Self contained HTML escapes text and excludes source paths",
+          "Three-card contact sheet PNG",
+          "Editable local board round trip",
+          "Long replay clamps to media start",
+          "Return to current subtitles and reload a local file",
+          "Save a reusable three beat visual sequence"
+        ]
+      }
+    },
+    "settings": {
+      "group": "settings",
+      "test": "Settings ranked aliases, counts and tool links",
+      "launchTest": "Settings tool links open their own background windows",
+      "controls": "SettingsMatchCount SettingsOcio SettingsLinkOpenShotWorkspace SettingsLinkOpenInspirationBoard SettingsLinkOpenPlaybackNotebook"
     }
   },
   "stateRegression": {

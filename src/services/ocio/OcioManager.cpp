@@ -7,6 +7,8 @@
 #include "common/events/api/IEventBus.h"
 
 #include <QDialog>
+#include <QApplication>
+#include <QCompleter>
 #include <QVBoxLayout>
 #include <QHBoxLayout>
 #include <QLabel>
@@ -513,26 +515,45 @@ void OcioManager::_rebuildOptions()
 void OcioManager::showSettings(QWidget* parent)
 {
     QDialog dlg(parent);
-    dlg.setWindowTitle("OCIO 颜色设置");
-    dlg.setMinimumWidth(420);
-
+    dlg.setWindowTitle(QStringLiteral("色彩空间与显示  ·  OpenColorIO"));
+    dlg.setObjectName(QStringLiteral("OcioDisplayDialog"));
+    dlg.setProperty("cgplay.surfaceRole",QStringLiteral("dialog"));
+    dlg.setMinimumWidth(560);
+    dlg.resize(630,500);
+    if (qApp->property("cgplay.automationBackground").toBool()) {
+        dlg.setAttribute(Qt::WA_DontShowOnScreen);
+        dlg.setAttribute(Qt::WA_ShowWithoutActivating);
+    }
     auto* vlay = new QVBoxLayout(&dlg);
+    vlay->setContentsMargins(18,16,18,16);
+    vlay->setSpacing(10);
 
     // ── Enable/Disable toggle ───────────────────────────────────────────────
     auto* chkEnabled = new QCheckBox("启用 OCIO 色彩管理", &dlg);
     chkEnabled->setChecked(_p->userEnabled);
-    chkEnabled->setToolTip("关闭后将使用线性 sRGB 显示");
+    chkEnabled->setObjectName(QStringLiteral("ocioEnabled"));
+    chkEnabled->setToolTip(QStringLiteral("关闭后跳过 OCIO 显示变换，仍可调整曝光和伽马。"));
     vlay->addWidget(chkEnabled);
+    auto* summary=new QLabel(&dlg);
+    summary->setTextFormat(Qt::PlainText);
+    summary->setObjectName(QStringLiteral("ocioRoute"));
+    summary->setWordWrap(true);
+    vlay->addWidget(summary);
 
     // ── 配置路径 ───────────────────────────────────────────────────────────
-    auto* grpConfig = new QGroupBox("配置", &dlg);
+    auto* grpConfig = new QGroupBox(QStringLiteral("色彩配置"), &dlg);
     auto* glay = new QHBoxLayout(grpConfig);
     auto* lblConfig = new QLineEdit(_p->configPath, &dlg);
     lblConfig->setObjectName(QStringLiteral("ocioConfigPath"));
     lblConfig->setReadOnly(true);
+    lblConfig->setMinimumHeight(32);
+    lblConfig->setToolTip(lblConfig->text().toHtmlEscaped());
+    lblConfig->setAccessibleName(QStringLiteral("OCIO 配置文件"));
     auto* btnBrowse = new QPushButton("浏览…", &dlg);
     auto* btnBuiltin = new QPushButton("内置", &dlg);
-    btnBuiltin->setToolTip("恢复内置 ACES 1.2/1.3 配置");
+    btnBuiltin->setToolTip(QStringLiteral("选择内置 ACES 1.3 配置"));
+    btnBuiltin->setObjectName(QStringLiteral("ocioBuiltin"));
+    btnBrowse->setObjectName(QStringLiteral("ocioBrowse"));
     glay->addWidget(lblConfig, 1);
     glay->addWidget(btnBuiltin);
     glay->addWidget(btnBrowse);
@@ -545,8 +566,16 @@ void OcioManager::showSettings(QWidget* parent)
     auto addCombo = [&](const QString& label, const QStringList& items,
                         const QString& current) -> QComboBox* {
         auto* row = new QHBoxLayout;
-        row->addWidget(new QLabel(label, &dlg), 0);
+        auto* key=new QLabel(label,&dlg);
+        key->setFixedWidth(98);
+        row->addWidget(key);
         auto* cb = new QComboBox(&dlg);
+        key->setBuddy(cb);
+        cb->setAccessibleName(label);
+        cb->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+        cb->setMinimumContentsLength(16);
+        cb->setMinimumHeight(33);
+        cb->setMaxVisibleItems(14);
         cb->addItems(items);
         int idx = items.indexOf(current);
         if (idx >= 0) cb->setCurrentIndex(idx);
@@ -555,12 +584,26 @@ void OcioManager::showSettings(QWidget* parent)
         return cb;
     };
 
-    auto* cbInput   = addCombo("输入颜色空间:",   availableColorSpaces(), _p->input);
-    auto* cbDisplay = addCombo("显示设备:", availableDisplays(),    _p->display);
-    auto* cbView    = addCombo("视图变换:",    availableViews(_p->display), _p->view);
+    auto* cbInput   = addCombo("输入色彩空间",   availableColorSpaces(), _p->input);
+    auto* cbDisplay = addCombo("显示设备", availableDisplays(),    _p->display);
+    auto* cbView    = addCombo("视图变换",    availableViews(_p->display), _p->view);
     cbInput->setObjectName(QStringLiteral("ocioInput"));
     cbDisplay->setObjectName(QStringLiteral("ocioDisplay"));
     cbView->setObjectName(QStringLiteral("ocioView"));
+    cbInput->setEditable(true);
+    cbInput->setInsertPolicy(QComboBox::NoInsert);
+    cbInput->lineEdit()->setPlaceholderText(QStringLiteral("输入关键词筛选，例如 ACES 或 Log"));
+    cbInput->setToolTip(QStringLiteral("可按名称中的任意连续文字筛选，应用时验证完整变换"));
+    cbInput->completer()->setCaseSensitivity(Qt::CaseInsensitive);
+    cbInput->completer()->setCompletionMode(QCompleter::PopupCompletion);
+    cbInput->completer()->setFilterMode(Qt::MatchContains);
+    auto route = [&] {
+        QString text=chkEnabled->isChecked() ?
+            QStringLiteral("%1    →    %2    /    %3").arg(cbInput->currentText(),cbDisplay->currentText(),cbView->currentText())
+            : QStringLiteral("保留原始色彩，曝光和伽马仍可单独调整。");
+        summary->setText(text);
+        summary->setToolTip(text.toHtmlEscaped());
+    };
 #ifdef CGPLAY_OCIO_ENABLED
     auto dialogConfig = _p->config;
 #endif
@@ -578,21 +621,37 @@ void OcioManager::showSettings(QWidget* parent)
 
     // Update views when display changes
     connect(cbDisplay, &QComboBox::currentTextChanged, &dlg, [&](const QString& d) {
+        const auto previous=cbView->currentText();
+        const auto views=dialogViews(d);
+        const QSignalBlocker block(cbView);
         cbView->clear();
-        cbView->addItems(dialogViews(d));
+        cbView->addItems(views);
+        if (views.contains(previous)) cbView->setCurrentText(previous);
+#ifdef CGPLAY_OCIO_ENABLED
+        else if (dialogConfig && !views.isEmpty()) {
+            const auto selected=QString::fromUtf8(dialogConfig->getDefaultView(d.toStdString().c_str()));
+            if (views.contains(selected)) cbView->setCurrentText(selected);
+        }
+#endif
+        route();
     });
+    connect(cbView,&QComboBox::currentTextChanged,&dlg,route);
+    connect(cbInput,&QComboBox::currentTextChanged,&dlg,route);
 
     vlay->addWidget(grpColor);
 
     // ── Exposure / Gamma ──────────────────────────────────────────────────────
-    auto* grpAdj = new QGroupBox("调整", &dlg);
-    auto* aform  = new QVBoxLayout(grpAdj);
+    auto* grpAdj = new QGroupBox(QStringLiteral("显示调整"), &dlg);
+    auto* aform  = new QHBoxLayout(grpAdj);
 
     auto addSpin = [&](const QString& label, double val, double min, double max,
                         double step) -> QDoubleSpinBox* {
         auto* row = new QHBoxLayout;
         row->addWidget(new QLabel(label, &dlg), 0);
         auto* sp = new QDoubleSpinBox(&dlg);
+        sp->setAccessibleName(label);
+        sp->setMinimumHeight(32);
+        sp->setKeyboardTracking(false);
         sp->setRange(min, max);
         sp->setSingleStep(step);
         sp->setValue(val);
@@ -601,16 +660,22 @@ void OcioManager::showSettings(QWidget* parent)
         return sp;
     };
 
-    auto* spExposure = addSpin("曝光 (EV):", _p->exposure, -10.0, 10.0, 0.25);
-    auto* spGamma    = addSpin("伽马:",          _p->gamma,    0.01,  4.0,  0.1);
+    auto* spExposure = addSpin("曝光 (EV)", _p->exposure, -10.0, 10.0, 0.25);
+    auto* spGamma    = addSpin("伽马",          _p->gamma,    0.01,  4.0,  0.1);
 
+    spExposure->setObjectName(QStringLiteral("ocioExposure"));
+    spGamma->setObjectName(QStringLiteral("ocioGamma"));
+    auto* resetGrade=new QPushButton(QStringLiteral("重置调整"),&dlg);
+    resetGrade->setObjectName(QStringLiteral("ocioResetGrade"));
+    connect(resetGrade,&QPushButton::clicked,&dlg,[=]{spExposure->setValue(0.);spGamma->setValue(1.);});
+    aform->addWidget(resetGrade);
     vlay->addWidget(grpAdj);
 
     // Enable/disable color controls based on checkbox
     auto updateEnabled = [&](bool enabled) {
         grpConfig->setEnabled(enabled);
         grpColor->setEnabled(enabled);
-        grpAdj->setEnabled(enabled);
+        route();
     };
     updateEnabled(chkEnabled->isChecked());
     connect(chkEnabled, &QCheckBox::toggled, &dlg, updateEnabled);
@@ -620,6 +685,10 @@ void OcioManager::showSettings(QWidget* parent)
         QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dlg);
     auto* configError = new QLabel(&dlg);
     configError->setObjectName(QStringLiteral("ocioConfigError"));
+    btns->button(QDialogButtonBox::Ok)->setText(QStringLiteral("应用"));
+    btns->button(QDialogButtonBox::Cancel)->setText(QStringLiteral("取消"));
+    for (auto* button:dlg.findChildren<QPushButton*>()) { button->setMinimumHeight(32);button->setAutoDefault(false); }
+    configError->setTextFormat(Qt::PlainText);
     configError->setWordWrap(true);
     vlay->addWidget(configError);
     vlay->addWidget(btns);
@@ -627,6 +696,7 @@ void OcioManager::showSettings(QWidget* parent)
     // Only the dialog owns this candidate. Cancel does not publish options or
     // replace the active config. Refresh names before the user confirms it.
     connect(lblConfig, &QLineEdit::textChanged, &dlg, [&](const QString& path) {
+        lblConfig->setToolTip(path.toHtmlEscaped());
 #ifdef CGPLAY_OCIO_ENABLED
         try {
             auto candidate = OCIO::Config::CreateFromFile(path.toStdString().c_str());
@@ -642,7 +712,8 @@ void OcioManager::showSettings(QWidget* parent)
             const QSignalBlocker block(cbDisplay);
             cbInput->clear(); cbInput->addItems(inputs);
             const char* role = candidate->getRoleColorSpace(OCIO::ROLE_SCENE_LINEAR);
-            cbInput->setCurrentText(inputs.contains(oldInput) ? oldInput : QString::fromUtf8(role));
+            cbInput->setCurrentText(inputs.contains(oldInput) ? oldInput :
+                role && *role ? QString::fromUtf8(role) : inputs.value(0));
             cbDisplay->clear(); cbDisplay->addItems(displays);
             cbDisplay->setCurrentText(displays.contains(oldDisplay) ? oldDisplay
                 : QString::fromUtf8(candidate->getDefaultDisplay()));
@@ -650,17 +721,21 @@ void OcioManager::showSettings(QWidget* parent)
             cbView->clear(); cbView->addItems(views);
             cbView->setCurrentText(views.contains(oldView) ? oldView
                 : QString::fromUtf8(candidate->getDefaultView(cbDisplay->currentText().toStdString().c_str())));
+            route();
             configError->clear();
+            configError->setToolTip({});
         } catch (const OCIO::Exception& e) {
-            configError->setText(tr("Cannot load OCIO config: %1").arg(QString::fromUtf8(e.what())));
+            configError->setText(QStringLiteral("无法读取配置，请检查文件路径和内容。悬停可查看详情。"));
+            configError->setToolTip(QString::fromUtf8(e.what()).toHtmlEscaped());
         }
 #endif
     });
 
     // Browse external .ocio file
     connect(btnBrowse, &QPushButton::clicked, &dlg, [&] {
-        QString path = QFileDialog::getOpenFileName(
-            &dlg, "打开 OCIO 配置", {}, "OCIO 配置 (*.ocio);;所有文件 (*)");
+        const QString path = qApp->property("cgplay.automationBackground").toBool()
+            ? dlg.property("automationOcioPath").toString()
+            : QFileDialog::getOpenFileName(&dlg, "打开 OCIO 配置", {}, "OCIO 配置 (*.ocio);;所有文件 (*)");
         if (!path.isEmpty()) lblConfig->setText(path);
     });
 
@@ -673,10 +748,17 @@ void OcioManager::showSettings(QWidget* parent)
         PreviewTransformSettings settings{chkEnabled->isChecked(), lblConfig->text(),
             cbInput->currentText(), cbDisplay->currentText(), cbView->currentText()};
         QString error;
-        if (!applyConfiguration(settings, &error)) {
-            configError->setText(tr("Cannot apply OCIO settings: %1").arg(error));
+        if (settings.enabled && (settings.input.trimmed().isEmpty() || settings.display.isEmpty() || settings.view.isEmpty())) {
+            configError->setText(QStringLiteral("请选择完整的输入空间、显示设备和视图变换。"));
             return;
         }
+        // While OCIO is off, a missing external config must not prevent grading.
+        if (settings.enabled && !applyConfiguration(settings, &error)) {
+            configError->setText(QStringLiteral("无法应用，请检查配置、输入色彩空间和视图。悬停可查看详情。"));
+            configError->setToolTip(error.toHtmlEscaped());
+            return;
+        }
+        if (!settings.enabled) setEnabled(false);
         setExposure(static_cast<float>(spExposure->value()));
         setGamma(static_cast<float>(spGamma->value()));
         dlg.accept();

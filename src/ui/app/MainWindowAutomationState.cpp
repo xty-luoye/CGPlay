@@ -197,6 +197,100 @@ QJsonArray MainWindow::_runInOutSmokeChecks(const QString& mediaPath)
         add(QStringLiteral("In-out clear keys at %1").arg(start), !playback->hasInPoint() && !playback->hasOutPoint());
         add(QStringLiteral("In-out cleared label at %1").arg(start), rangeLabel && rangeLabel->isHidden());
     }
+    // Reproduce both sides of a late playback tick without relying on machine
+    // load. The movie clock can already be on the far side of the source.
+    {
+        const auto native = playback->player();
+        const auto source = native->getTimeRange();
+        const double rate = source.duration().rate();
+        const auto at = [&](int frame) {
+            return source.start_time().rescaled_to(rate) + OTIO_NS::RationalTime(frame, rate);
+        };
+        const auto rangeIs = [&](int first, int count) {
+            const auto& selected = native->getInOutRange();
+            return selected.start_time() == at(first) &&
+                selected.duration() == OTIO_NS::RationalTime(count, rate);
+        };
+        const auto tickIs = [&](int frame) { return native->getCurrentTime() == at(frame); };
+        const auto checkLateTick = [&](bool reverse) {
+            const int a = reverse ? 0 : total - span - 1;
+            const int b = a + span;
+            playback->setInPoint(a);
+            playback->setOutPoint(b);
+            playback->seekToFrame(reverse ? a + 1 : b - 1);
+            if (reverse) playback->reverse(); else playback->forward();
+            const int first = a + int(reverse);
+            const bool nativeBound = rangeIs(first, span);
+            // A direct seek outside either edge must not leak into the player.
+            playback->seekToFrame(reverse ? total - 1 : 0);
+            const bool jump = tickIs(reverse ? b : a);
+            playback->seekRelative(reverse ? span + 1 : -span - 1);
+            const bool relative = tickIs(reverse ? first : b - 1);
+            // Bypass the controller once to emulate a complete source wrap.
+            // The engine must constrain it before emitting another UI frame.
+            native->seek(at(reverse ? total - 1 : 0));
+            bool bounded = true;
+            int updates = 0;
+            QObject receiver;
+            connect(playback->signalProxy(), &PlaybackServiceSignals::currentFrameChanged, &receiver,
+                [&](int frame, int) {
+                    bounded &= frame >= first && frame < first + span;
+                    ++updates;
+                });
+            settle(420);
+            disconnect(playback->signalProxy(), nullptr, &receiver, nullptr);
+            const bool nativeInside = native->getInOutRange().contains(native->getCurrentTime());
+            playback->pause();
+            add(reverse ? "In-out reverse late tick at head" : "In-out forward late tick at tail",
+                nativeBound && jump && relative && nativeInside && bounded && updates > 0 &&
+                native->getInOutRange() == source,
+                {{"nativeBound",nativeBound},{"absolute",jump},{"relative",relative},{"bounded",bounded},
+                 {"updates",updates},{"nativeInside",nativeInside}});
+            playback->clearInOutPoints();
+        };
+        checkLateTick(true);
+        checkLateTick(false);
+
+        const int a = total / 2;
+        playback->setInPoint(a);
+        playback->setOutPoint(a + span);
+        playback->seekToFrame(0);
+        const bool pauseFree = tickIs(0) && native->getInOutRange() == source;
+        playback->forward();
+        const bool entered = tickIs(a) && rangeIs(a,span);
+        playback->reverse();
+        const bool reversed = tickIs(a+span) && rangeIs(a+1,span);
+        playback->togglePlay();
+        playback->seekToFrame(total-1);
+        const bool released = tickIs(total-1) && native->getInOutRange() == source;
+        playback->togglePlay();
+        const bool resumed = tickIs(a+span) && rangeIs(a+1,span);
+        playback->setOutPoint(a+1);
+        const bool single = tickIs(a+1) && rangeIs(a+1,1);
+        playback->clearOutPoint();
+        const bool cleared = native->getInOutRange() == source;
+        playback->pause();
+        add("In-out change direction, toggle, edit and clear",
+            pauseFree && entered && reversed && released && resumed && single && cleared,
+            {{"paused",pauseFree},{"entered",entered},{"reversed",reversed},{"released",released},
+             {"resumed",resumed},{"single",single},{"cleared",cleared}});
+
+        playback->setOutPoint(a+span);
+        playback->seekToFrame(a+1);
+        playback->forward();
+        playback->prevFrame();
+        const bool step = tickIs(a) && native->getInOutRange() == source;
+        playback->forward();
+        playback->gotoEnd();
+        const bool end = tickIs(total-1) && native->getInOutRange() == source;
+        playback->reverse();
+        playback->gotoStart();
+        const bool start = tickIs(0) && native->getInOutRange() == source;
+        playback->pause();
+        playback->clearInOutPoints();
+        add("In-out stepping and endpoint navigation release the range", step && end && start,
+            {{"step",step},{"start",start},{"end",end}});
+    }
     playback->seekToFrame(total / 2);
     settle();
     playback->forward();

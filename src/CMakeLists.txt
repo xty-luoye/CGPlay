@@ -33,6 +33,10 @@ set(CGPLAY_SOURCES
     ui/app/FullscreenController.h
     ui/app/SubtitleSessionController.h
     ui/app/ApplicationSettings.cpp
+    ui/app/PlaybackTools.cpp
+    ui/app/PlaybackTools.h
+    ui/app/InspirationBoard.cpp
+    ui/app/InspirationBoard.h
     ui/app/ApplicationSubtitles.cpp
     ui/app/ApplicationUiSupport.cpp
     ui/app/ApplicationInternal.h
@@ -207,6 +211,12 @@ set(CGPLAY_SOURCES
     ui/viewer/TlViewport.h
     ui/viewer/ViewerWidget.cpp
     ui/viewer/ViewerWidget.h
+    ui/viewer/ReviewInspector.cpp
+    ui/viewer/ReviewInspector.h
+    ui/viewer/LightMixer.cpp
+    ui/viewer/LightMixer.h
+    ui/viewer/FrameScope.cpp
+    ui/viewer/FrameScope.h
     ui/viewer/api/IActivePlaybackView.h
     ui/viewer/api/IOverlayHost.h
     ui/viewer/api/IOverlayProvider.h
@@ -308,10 +318,15 @@ set(CGPLAY_QUICKLOOK_SOURCES
     ui/viewer/TlViewport.h
     ui/viewer/ViewerWidget.cpp
     ui/viewer/ViewerWidget.h
+    ui/viewer/ReviewInspector.cpp
+    ui/viewer/ReviewInspector.h
+    ui/viewer/LightMixer.cpp
+    ui/viewer/LightMixer.h
+    ui/viewer/FrameScope.cpp
+    ui/viewer/FrameScope.h
 
-    features/annotation/AnnotationOverlay.cpp
-    features/annotation/AnnotationOverlay.h
-
+    # QuickLook has no annotation provider or AnnotationManager. ViewerWidget
+    # takes an optional QWidget overlay and does not instantiate the editor.
     core/playback/PlaybackController.cpp
     core/playback/PlaybackController.h
     core/playback/PlaybackStats.cpp
@@ -364,6 +379,31 @@ if(WIN32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../resources/CGPlay.rc")
 endif()
 
 add_executable(CGPlay WIN32 ${CGPLAY_SOURCES})
+
+# Optional standalone shot review. No DCC or configure-time download.
+get_filename_component(_cgplay_shot_default
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../CGPlay-deps/shot_inspection_20261220/prefix" ABSOLUTE)
+set(CGPLAY_SHOT_SDK "${_cgplay_shot_default}" CACHE PATH
+    "Prefix containing Alembic Ogawa and ufbx for camera and shot playback")
+if(CGPLAY_USE_TLRENDER AND EXISTS "${CGPLAY_SHOT_SDK}/include/Alembic/AbcGeom/All.h" AND
+   EXISTS "${CGPLAY_SHOT_SDK}/include/ufbx.h" AND
+   EXISTS "${CGPLAY_SHOT_SDK}/lib/Alembic.lib" AND EXISTS "${CGPLAY_SHOT_SDK}/lib/ufbx.lib" AND
+   EXISTS "${CGPLAY_FFMPEG_INSTALL_DIR}/include/libavformat/avformat.h")
+    target_sources(CGPlay PRIVATE ui/app/ShotModel.cpp ui/app/ShotModel.h
+        ui/app/ShotWorkspace.cpp ui/app/ShotWorkspace.h)
+    target_compile_definitions(CGPlay PRIVATE CGPLAY_SHOT_IO)
+    target_include_directories(CGPlay PRIVATE "${CGPLAY_SHOT_SDK}/include")
+    target_link_libraries(CGPlay PRIVATE "${CGPLAY_SHOT_SDK}/lib/Alembic.lib"
+        "${CGPLAY_SHOT_SDK}/lib/ufbx.lib")
+    foreach(_shot_dep Imath::Imath FFmpeg::avformat FFmpeg::avcodec FFmpeg::avutil FFmpeg::swscale)
+        if(TARGET ${_shot_dep})
+            target_link_libraries(CGPlay PRIVATE ${_shot_dep})
+        endif()
+    endforeach()
+    message(STATUS "CGPlay shot support enabled with ${CGPLAY_SHOT_SDK}")
+else()
+    message(STATUS "CGPlay shot support disabled (set CGPLAY_SHOT_SDK to an Alembic + ufbx prefix)")
+endif()
 add_executable(CGPlayQuickLook WIN32 ${CGPLAY_QUICKLOOK_SOURCES})
 
 if(WIN32)

@@ -173,7 +173,10 @@ QString thumbnailHardwareFormat(const QJsonObject& stream, double fps)
     if (stream.value(QStringLiteral("codec_name")).toString() == QStringLiteral("hevc")) {
         if (width >= 7680 && pixelFormat == QStringLiteral("yuv420p"))
             return QStringLiteral("nv12");
-        else if (width >= 3840 && fps >= 50 && pixelFormat == QStringLiteral("yuv420p10le"))
+        // Two concurrent software decodes of an 8K long-GOP stream can
+        // starve playback even at 24/30 fps. Both paths retry on the CPU.
+        if ((width >= 7680 || (width >= 3840 && fps >= 50)) &&
+            pixelFormat == QStringLiteral("yuv420p10le"))
             return QStringLiteral("p010le");
     }
     return {};
@@ -227,6 +230,7 @@ bool buildVideoThumbnailBatch(
     std::vector<std::shared_ptr<ThumbnailDiskCache::Lease>> leases;
     QVector<QString> destinations;
     for (const int frame : frames) {
+        if (job && job->shouldStop()) return false;
         const QString destination = cachePathForVideoFrame(path, frame, size, fps, diskPolicy);
         auto lease = ThumbnailDiskCache::acquire(destination, [job] { return job && job->shouldStop(); });
         if (!lease) return false;
@@ -531,7 +535,7 @@ QImage ThumbnailService::makePlaylistImage(
         const MediaInfo& info = mediaInfo ? *mediaInfo : probedInfo;
         const int sampleFrame = std::max(0, std::min(info.effectiveFrameCount() / 4, info.effectiveFrameCount() - 1));
         std::optional<QJsonObject> stream;
-        bool allowHardwareSeek = info.effectiveFrameCount() > 1800;
+        bool allowHardwareSeek = info.width >= 7680 || info.effectiveFrameCount() > 1800;
         image = loadVideoFrame(path, sampleFrame, info.fps, playlistSize, job, ThumbnailDiskCache::policy(), stream, allowHardwareSeek);
     }
 
@@ -625,6 +629,7 @@ QVector<ThumbnailFrame> ThumbnailService::buildTimelineThumbnails(
         QVector<int> missingFrames;
         missingFrames.reserve(displayFrames.size());
         for (const int displayFrame : displayFrames) {
+            if (job && job->shouldStop()) return out;
             if (!QFileInfo::exists(cachePathForVideoFrame(path, displayFrame, timelineSize, fps, diskPolicy))) {
                 missingFrames.push_back(displayFrame);
             }

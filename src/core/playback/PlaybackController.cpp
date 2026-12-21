@@ -563,6 +563,45 @@ struct PlaybackController::Private
     int     inPoint  = -1;
     int     outPoint = -1;
 
+    int boundedFrame(int frame, int state) const
+    {
+        if (inPoint < 0 || outPoint <= inPoint) return frame;
+        // Forward plays [A,B), reverse plays (A,B]. Paused browsing is free.
+        if (state == 1 && (frame < inPoint || frame >= outPoint)) return inPoint;
+        if (state == 2 && (frame <= inPoint || frame > outPoint)) return outPoint;
+        return frame;
+    }
+
+#if CGPLAY_HAS_TLRENDER
+    bool abRangeActive = false;
+    void releaseABRange()
+    {
+        if (!std::exchange(abRangeActive, false) || !player) return;
+        player->setInOutRange(player->getTimeRange());
+    }
+
+    void syncABRange()
+    {
+        const int state = player ? playbackStateToInt(player->getPlayback()) : 0;
+        if (!state || loopMode != 0 || inPoint < 0 || outPoint <= inPoint) {
+            releaseABRange();
+            return;
+        }
+        // Bound the decoder and audio clock as well as the UI. If a tick is
+        // delayed past the source boundary, the native wrap stays inside A/B.
+        const auto& source = player->getTimeRange();
+        const double rate = source.duration().rate();
+        const auto zero = source.start_time().rescaled_to(rate);
+        const int first = inPoint + (state == 2 ? 1 : 0);
+        const int current = sourceFrameIndex(*player, totalStub);
+        const int target = boundedFrame(current, state);
+        if (target != current) player->seek(zero + OTIO_NS::RationalTime(target, rate));
+        player->setInOutRange(OTIO_NS::TimeRange(
+            zero + OTIO_NS::RationalTime(first, rate), OTIO_NS::RationalTime(outPoint - inPoint, rate)));
+        abRangeActive = true;
+    }
+#endif
+
     // v1.1 性能层
     bool    readAheadEnabled = true;
     int     lastReadAheadFrame = -1;
@@ -594,6 +633,14 @@ PlaybackController::PlaybackController(
     }
     _p->stats = new PlaybackStats(this);
     _p->signalProxy = new PlaybackServiceSignals(this);
+
+#if CGPLAY_HAS_TLRENDER
+    // Keep selection changes synchronous, ahead of UI and service observers.
+    const auto syncRange = [this] { _p->syncABRange(); };
+    connect(this, &PlaybackController::playbackStateChanged, this, syncRange);
+    connect(this, &PlaybackController::playbackOptionsChanged, this, syncRange);
+    connect(this, &PlaybackController::inOutPointsChanged, this, syncRange);
+#endif
 
     connect(this, &PlaybackController::fileOpened, _p->signalProxy, &PlaybackServiceSignals::fileOpened);
     connect(this, &PlaybackController::fileOpenFailed, _p->signalProxy, &PlaybackServiceSignals::fileOpenFailed);
@@ -1430,7 +1477,10 @@ void PlaybackController::togglePlay()
 void PlaybackController::nextFrame()
 {
 #if CGPLAY_HAS_TLRENDER
-    if (_p->player) _p->player->frameNext();
+    if (_p->player) {
+        _p->releaseABRange();
+        _p->player->frameNext();
+    }
 #else
     stop();
     _p->frameStub = std::min(_p->frameStub + 1, _p->totalStub - 1);
@@ -1441,7 +1491,10 @@ void PlaybackController::nextFrame()
 void PlaybackController::prevFrame()
 {
 #if CGPLAY_HAS_TLRENDER
-    if (_p->player) _p->player->framePrev();
+    if (_p->player) {
+        _p->releaseABRange();
+        _p->player->framePrev();
+    }
 #else
     stop();
     _p->frameStub = std::max(0, _p->frameStub - 1);
@@ -1455,7 +1508,7 @@ void PlaybackController::seekRelative(int deltaFrames)
     if (_p->player) {
         const auto currentTime = _p->player->getCurrentTime();
         if (_p->loopMode == 0) {
-            const auto& range = _p->player->getTimeRange();
+            const auto& range = _p->abRangeActive ? _p->player->getInOutRange() : _p->player->getTimeRange();
             const double rate = range.duration().rate();
             const auto sourceStart = range.start_time().rescaled_to(rate);
             const qint64 totalFrames = std::max<qint64>(1, std::llround(range.duration().value()));
@@ -1480,10 +1533,11 @@ void PlaybackController::seekToFrame(int frame)
 {
 #if CGPLAY_HAS_TLRENDER
     if (_p->player) {
-        auto range = _p->player->getTimeRange();
-        double rate = range.start_time().rate();
-        _p->player->seek(OTIO_NS::RationalTime(
-            range.start_time().value() + frame, rate));
+        if (_p->abRangeActive)
+            frame = _p->boundedFrame(frame, playbackStateToInt(_p->player->getPlayback()));
+        const auto& range = _p->player->getTimeRange();
+        const double rate = range.duration().rate();
+        _p->player->seek(range.start_time().rescaled_to(rate) + OTIO_NS::RationalTime(frame, rate));
     }
 #else
     _p->frameStub = std::clamp(frame, 0, _p->totalStub - 1);
@@ -1494,7 +1548,10 @@ void PlaybackController::seekToFrame(int frame)
 void PlaybackController::gotoStart()
 {
 #if CGPLAY_HAS_TLRENDER
-    if (_p->player) _p->player->gotoStart();
+    if (_p->player) {
+        _p->releaseABRange();
+        _p->player->gotoStart();
+    }
 #else
     stop();
     _p->frameStub = 0;
@@ -1505,7 +1562,10 @@ void PlaybackController::gotoStart()
 void PlaybackController::gotoEnd()
 {
 #if CGPLAY_HAS_TLRENDER
-    if (_p->player) _p->player->gotoEnd();
+    if (_p->player) {
+        _p->releaseABRange();
+        _p->player->gotoEnd();
+    }
 #else
     stop();
     _p->frameStub = _p->totalStub - 1;
@@ -1594,31 +1654,13 @@ bool PlaybackController::hasInOutRange() const {
 
 void PlaybackController::_enforceLoopBounds()
 {
-    if (!hasInOutRange()) return;
-
+    // A delayed UI tick may see the opposite end of the *whole* source.
+    // Validate both edges even when the native clock has already wrapped.
+    const int target = _p->boundedFrame(_p->frameStub, _p->stateStub);
+    if (target == _p->frameStub) return;
+    _p->frameStub = target;
 #if CGPLAY_HAS_TLRENDER
-    if (_p->player) {
-        auto pb = _p->player->getPlayback();
-        if (pb == tl::Playback::Forward && _p->frameStub >= _p->outPoint) {
-            _p->frameStub = _p->inPoint;
-            auto range = _p->player->getTimeRange();
-            double rate = range.start_time().rate();
-            _p->player->seek(OTIO_NS::RationalTime(
-                range.start_time().value() + _p->inPoint, rate));
-        } else if (pb == tl::Playback::Reverse && _p->frameStub <= _p->inPoint) {
-            _p->frameStub = _p->outPoint;
-            auto range = _p->player->getTimeRange();
-            double rate = range.start_time().rate();
-            _p->player->seek(OTIO_NS::RationalTime(
-                range.start_time().value() + _p->outPoint, rate));
-        }
-    }
-#else
-    // Stub mode: wrap in A-B range
-    if (_p->stateStub == 1 && _p->frameStub >= _p->outPoint)
-        _p->frameStub = _p->inPoint;
-    else if (_p->stateStub == 2 && _p->frameStub <= _p->inPoint)
-        _p->frameStub = _p->outPoint;
+    seekToFrame(target);
 #endif
 }
 

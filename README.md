@@ -2,11 +2,11 @@
 
 CGPlay 是面向 VFX、动画和合成审片流程的 Windows 播放器，使用 C++20、Qt 6、tlRender 和 Python 构建。项目开发目录曾使用 RVLite 名称，代码中仍保留部分命名。
 
-当前正式版为 **1.0.9**。已安装的用户可在应用内检查更新。
+当前正式版为 **1.0.9.01**。已安装的用户可在应用内检查更新。
 
-- [下载完整离线安装包](https://github.com/xty-luoye/CGPlay/releases/download/v1.0.9/CGPlay_Setup_1.0.9_full.exe)
-- [从 1.0.8.04 完整版升级](https://github.com/xty-luoye/CGPlay/releases/download/v1.0.9/CGPlay_Update_1.0.8.04_to_1.0.9_win64.zip)
-- [本版完整更新说明](docs/RELEASE_NOTES_1.0.9.md)
+- [下载完整离线安装包](https://github.com/xty-luoye/CGPlay/releases/download/v1.0.9.01/CGPlay_Setup_1.0.9.01_full.exe)
+- [从 1.0.9 完整版升级](https://github.com/xty-luoye/CGPlay/releases/download/v1.0.9.01/CGPlay_Update_1.0.9_to_1.0.9.01_win64.zip)
+- [本版完整更新说明](docs/RELEASE_NOTES_1.0.9.01.md)
 - [使用说明](docs/CGPlay_使用说明_1.0.7.md)
 - [构建说明与当前限制](docs/OFFICIAL_BUILD.md)
 - [贡献指南](CONTRIBUTING.md)
@@ -25,6 +25,14 @@ CGPlay 是面向 VFX、动画和合成审片流程的 Windows 播放器，使用
 - Windows QuickLook 预览、文件关联与视频缩略图。
 
 实际支持的媒体格式取决于 tlRender、FFmpeg、OpenImageIO 和编码器的构建配置。
+
+## 1.0.9.01 更新
+
+- 打开 ABC、FBX 或 OBJ，检查动画和相机画幅，与 MOV 对位，扫描出框区间并导出轨迹。
+- 查看 EXR 通道和灯光层，调节曝光，对比调光方案。新增波形、取色和差异热图。
+- 新增灵感板、字幕与时间笔记、重听回看和定时暂停。优化缩略图，修复 A/B 循环越界。
+
+安装后可将安装目录中的 `Examples/RobotReview.cgshot` 拖入播放器，按[镜头与色彩工具指南](docs/SHOT_TOOLS_1.0.9.01.md)试用。详见[本版更新说明](docs/RELEASE_NOTES_1.0.9.01.md)。
 
 ## 1.0.9 更新
 

@@ -1,10 +1,10 @@
 !define PRODUCT_NAME "CGPlay"
 !ifndef APP_VERSION
-  !define APP_VERSION "1.0.9"
+  !define APP_VERSION "1.0.9.01"
 !endif
 !define PRODUCT_VERSION "${APP_VERSION}"
 !ifndef APP_FILE_VERSION
-  !define APP_FILE_VERSION "1.0.9.0"
+  !define APP_FILE_VERSION "1.0.9.1"
 !endif
 !ifndef PACKAGE_MODE
   !define PACKAGE_MODE "full"

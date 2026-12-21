@@ -1,4 +1,9 @@
 #include "ApplicationInternal.h"
+#include "PlaybackTools.h"
+#include "InspirationBoard.h"
+#ifdef CGPLAY_SHOT_IO
+#include "ShotWorkspace.h"
+#endif
 #include "common/theme/ReviewStyle.h"
 #include <QActionGroup>
 #include <QThreadPool>
@@ -343,6 +348,8 @@ bool MainWindow::rebuildViewerForRuntime()
     auto* viewer = new ViewerWidget(_p->playbackCtrl, _p->ocioManager, _p->viewerShell);
     _p->viewerShellLayout->insertWidget(0, viewer, 1);
     _p->viewer = viewer;
+    if (auto* menu = menuBar()->findChild<QMenu*>(QStringLiteral("ReviewColorMenu")))
+        viewer->addInspectionMenus(menu);
 
     connect(_p->viewer, &ViewerWidget::resolutionChanged, this, [this](int w, int h) {
         if (_p->lblRes) {
@@ -352,6 +359,9 @@ bool MainWindow::rebuildViewerForRuntime()
             _p->topBar->resolutionLabel()->setText(QString("%1x%2").arg(w).arg(h));
         }
     });
+#ifdef CGPLAY_SHOT_IO
+    shot::enableSceneDrop(_p->viewer, this, _p->playbackCtrl);
+#endif
     connect(_p->viewer, &ViewerWidget::droppedFile, this, [this](const QString& p) {
         openFile(p);
     });
@@ -838,12 +848,29 @@ void MainWindow::_setupMenuBar()
             this,
             QStringLiteral("打开媒体"),
             {},
+#ifdef CGPLAY_SHOT_IO
+            MediaProbe::mediaFileDialogFilter().replace(QStringLiteral(";;所有文件"),
+                QStringLiteral(";;三维模型、相机与对位 (*.abc *.fbx *.obj *.cgshot);;所有文件")));
+#else
             MediaProbe::mediaFileDialogFilter());
+#endif
         if (!path.isEmpty()) {
             openFile(path);
         }
     })->setShortcut(QKeySequence::Open);
 
+#ifdef CGPLAY_SHOT_IO
+    auto* sceneAction = fileMenu->addAction(QStringLiteral("三维镜头检查…"));
+    sceneAction->setObjectName(QStringLiteral("OpenShotWorkspace"));
+    sceneAction->setToolTip(QStringLiteral("查看 ABC、FBX 和 OBJ，载入相机与 MOV 对位"));
+    connect(sceneAction, &QAction::triggered, this, [this] { shot::showWorkspace(this,{},_p->playbackCtrl); });
+#endif
+    auto* boardAction = fileMenu->addAction(QStringLiteral("灵感板…"));
+    boardAction->setObjectName(QStringLiteral("OpenInspirationBoard"));
+    boardAction->setToolTip(QStringLiteral("收集画面、配色和文字，导出图片或离线网页"));
+    connect(boardAction,&QAction::triggered,this,[this] {
+        openInspirationBoard(this,[this]{ return _p->viewer.data(); });
+    });
     fileMenu->addSeparator();
     fileMenu->addAction(QStringLiteral("新建会话"), this, [this] {
         if (!_confirmSessionChange()) return;
@@ -1432,6 +1459,9 @@ void MainWindow::_setupMenuBar()
         });
     }
     _applyMenuContributions(mb);
+    ocioMenu->setObjectName(QStringLiteral("ReviewColorMenu"));
+    ocioMenu->addSeparator();
+    _p->viewer->addInspectionMenus(ocioMenu);
 
     auto* audioMenu = mb->addMenu(QStringLiteral("音频"));
     auto* muteAction = audioMenu->addAction(QStringLiteral("静音切换"));
@@ -1473,6 +1503,15 @@ void MainWindow::_setupMenuBar()
     connect(endAction, &QAction::triggered, this, [this] { _executeCommandId(QStringLiteral("playback.gotoEnd")); });
     endAction->setShortcut(Qt::Key_End); tagCommandAction(endAction, QStringLiteral("playback.gotoEnd"));
 
+    auto* more = _p->playbackBar->findChild<QToolButton*>(QStringLiteral("PlaybackBarMore"));
+    if (more) more->setToolTip(QStringLiteral("步长、字幕、时间笔记、回看和定时暂停"));
+    installPlaybackTools(this,pbMenu,more ? more->menu() : nullptr,_p->playbackCtrl,[this] {
+        const auto& state = _p->subtitleSession.state();
+        if (state.checkedPath == _p->currentPath && !state.checkedFingerprint.isEmpty() &&
+            state.checkedFingerprint == state.generatedSubtitleMediaFingerprint)
+            return state.generatedSubtitleCues;
+        return QVector<GeneratedSubtitleCue>();
+    });
     auto* hwMenu = pbMenu->addMenu(QStringLiteral("硬件解码"));
     hwMenu->setObjectName(QStringLiteral("videoDecodeMenu"));
     auto* decodeApp = qobject_cast<Application*>(qApp);
@@ -2835,6 +2874,10 @@ void MainWindow::_connectSignals()
     connect(_p->compareBar, &CompareToolbar::shotBFileDropped, this, [this](const QString& p){
         _selectCompareB(p);
     });
+#ifdef CGPLAY_SHOT_IO
+    shot::enableSceneDrop(this, this, _p->playbackCtrl);
+    shot::enableSceneDrop(_p->viewer, this, _p->playbackCtrl);
+#endif
     connect(_p->viewer, &ViewerWidget::droppedFile, this, [this](const QString& p){
         openFile(p);
     });

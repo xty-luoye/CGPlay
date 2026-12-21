@@ -1,4 +1,7 @@
 #include "ApplicationInternal.h"
+#ifdef CGPLAY_SHOT_IO
+#include "ShotWorkspace.h"
+#endif
 
 #include "common/jobs/JobSystem.h"
 
@@ -120,6 +123,12 @@ void MainWindow::_openFile(const QString& path, const MediaOpenProbe* prepared,
                            const QPersistentModelIndex& playlistItem)
 {
     if (path.isEmpty()) return;
+#ifdef CGPLAY_SHOT_IO
+    if (shot::isScenePath(path)) {
+        shot::showWorkspace(this, path, _p->playbackCtrl);
+        return;
+    }
+#endif
     const bool fromPlaylist = playlistItem.isValid();
     // Supersede a slow AV1/PNG conversion immediately, including while the
     // replacement is still being probed or will ultimately be rejected.

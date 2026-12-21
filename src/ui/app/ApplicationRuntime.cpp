@@ -199,7 +199,7 @@ Application::Application(int& argc, char** argv)
         previousStartupPhaseMs = elapsedMs;
     };
     setApplicationName("CGPlay");
-    setApplicationVersion("1.0.9");
+    setApplicationVersion("1.0.9.01");
     setOrganizationName("CGPlay");
     _initStyle();
     _parseArgs();
@@ -1529,6 +1529,7 @@ void Application::refreshAppearanceSettings()
     setProperty("cgplay.viewerColor", tokens.surfaceViewer.name(QColor::HexArgb));
     setProperty("cgplay.dialogColor", tokens.surfaceDialog.name(QColor::HexArgb));
     setProperty("cgplay.textColor", tokens.textPrimary.name(QColor::HexArgb));
+    setProperty("cgplay.textSecondaryColor", tokens.textSecondary.name(QColor::HexArgb));
     setProperty("cgplay.borderColor", tokens.borderNormal.name(QColor::HexArgb));
     setProperty("cgplay.accentColor", tokens.accentNormal.name(QColor::HexArgb));
     setProperty("cgplay.useConfiguredBackdrop", true);
@@ -1571,7 +1572,10 @@ void Application::refreshAppearanceSettings()
         "QComboBox:hover,QLineEdit:focus,QPlainTextEdit:focus{border-color:%6;} "
         "QDockWidget,QGroupBox,QTabWidget::pane{background:%15;color:%2;border-color:%4;} "
         "QToolBar,QMenuBar{background:%17;color:%2;} QMenuBar::item:selected{background:%5;} "
-        "QMenu{background:%15;color:%2;border:1px solid %4;} QMenu::item:selected{background:%13;color:%2;} "
+        "QMenu{background:%15;color:%2;border:1px solid %4;padding:5px;} "
+        "QMenu::item{padding:7px 34px 7px 28px;border-radius:5px;} "
+        "QMenu::item:selected{background:%13;color:%14;} QMenu::item:disabled{color:%10;} "
+        "QMenu::separator{height:1px;background:%4;margin:5px 9px;} "
         "QStatusBar{background:%18;color:%11;border-top:1px solid %4;} QStatusBar QLabel{color:%11;background:transparent;} "
         "QToolTip{background:%19;color:%20;border:1px solid %4;} "
         "QLabel#GeneratedSubtitleOverlayLabel{background:%21;color:%2;} QWidget#cgplayViewerShell{background:%22;}");
@@ -1722,8 +1726,9 @@ void Application::refreshAppearanceSettings()
             settingsDialog->setStyleSheet(dialogStyle);
         }
         if (_mainWindow->menuBar()) {
-            _mainWindow->menuBar()->setStyleSheet(QStringLiteral("QMenuBar{background:%1;color:%2;} QMenuBar::item:selected{background:%3;} QMenu{background:%4;color:%2;} QMenu::item:selected{background:%3;}")
-                .arg(tokens.surfaceToolbar.name(QColor::HexArgb), tokens.textPrimary.name(QColor::HexArgb), tokens.selection.name(QColor::HexArgb), tokens.surfacePanel.name(QColor::HexArgb)));
+            _mainWindow->menuBar()->setStyleSheet(QStringLiteral("QMenuBar{background:%1;color:%2;} QMenuBar::item:selected{background:%3;} QMenu{background:%4;color:%2;} QMenu::item:selected{background:%5;color:%6;}")
+                .arg(tokens.surfaceToolbar.name(QColor::HexArgb), tokens.textPrimary.name(QColor::HexArgb), tokens.selection.name(QColor::HexArgb), tokens.surfacePanel.name(QColor::HexArgb),
+                     tokens.selection.name(QColor::HexArgb), tokens.selectionText.name(QColor::HexArgb)));
         }
         if (_mainWindow->statusBar()) {
             _mainWindow->statusBar()->setStyleSheet(QStringLiteral(

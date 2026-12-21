@@ -2,11 +2,21 @@
 #include "common/jobs/JobSystem.h"
 #include "playback/api/Timecode.h"
 
+#include "../viewer/TlViewport.h"
+#include <QListWidget>
+#include <QOpenGLWidget>
+#include <QDoubleSpinBox>
+#include <QDialogButtonBox>
+#include <QCompleter>
+#include <QComboBox>
+#include <QCheckBox>
 #include <QAbstractProxyModel>
 #include <QDragEnterEvent>
 #include <QDropEvent>
 #include <QEventLoop>
 #include <QImage>
+#include <QPainter>
+#include <QJsonDocument>
 #include <QLineEdit>
 #include <QPushButton>
 #include <QListView>
@@ -93,6 +103,937 @@ QJsonArray MainWindow::_runPlaybackInteractionSmokeChecks(const QString& mediaPa
         (initialFocus == viewer || viewer->isAncestorOf(initialFocus)),
         {{"focusedWidget", initialFocus ? initialFocus->objectName() : QString()},
          {"focusedClass", initialFocus ? QString::fromLatin1(initialFocus->metaObject()->className()) : QString()}});
+    const QString fixtureRoot=qEnvironmentVariable("CGPLAY_INSPECTION_FIXTURES");
+    if (!fixtureRoot.isEmpty() && qApp->property("cgplay.automationBackground").toBool() && _p->userSettings &&
+        _p->userSettings->application().startsWith(QStringLiteral("CGPlayAutomation_"))) {
+        const QDir output(qEnvironmentVariable("CGPLAY_SMOKE_EVIDENCE_DIR"));
+        const auto group=qEnvironmentVariable("CGPLAY_INSPECTION_PART");
+        auto runPart=[&](const char* name){return group.isEmpty() || group==QString::fromLatin1(name);};
+        auto fixture=[&](const char* name){return QDir(fixtureRoot).filePath(QString::fromLatin1(name));};
+        auto saveWidget=[&](QWidget* widget, const QString& name) {
+            return widget && widget->grab().save(output.filePath(name+QStringLiteral(".png")));
+        };
+        auto until=[](const std::function<bool()>& condition) {
+            QElapsedTimer clock;clock.start();
+            while (!condition() && clock.elapsed()<15000) settlePlaybackInteraction(30);
+            return condition();
+        };
+        auto action=[&](const char* id){
+            auto* a=findChild<QAction*>(QString::fromLatin1(id));
+            if (!a || !a->isEnabled()) return false;
+            a->trigger();
+            settlePlaybackInteraction(130);
+            return true;
+        };
+        auto media=[&](const char* file) {
+            const auto path=fixture(file);
+            openFile(path);
+            const bool ready=until([&]{
+                return playback->isValid() && QFileInfo(playback->currentPath()).fileName()==QFileInfo(path).fileName() &&
+                    viewer->viewport() && viewer->viewport()->hasDrawnSourceFrame();
+            });
+            playback->pause();
+            settlePlaybackInteraction(240);
+            return ready;
+        };
+        playback->pause();
+        playback->setMute(true);
+#ifdef CGPLAY_SHOT_IO
+        if (runPart("shot")) {
+            const bool haveMovie=media("RobotPlate.mov");
+            playback->seekToFrame(32);
+            settlePlaybackInteraction(280);
+            const auto original = playback->currentPath();
+            const bool command = action("OpenShotWorkspace");
+            auto* initialWorkspace = findChild<QDialog*>("ShotWorkspace");
+            add("Open 3D inspector from File menu",command && initialWorkspace && initialWorkspace->isVisible() &&
+                saveWidget(initialWorkspace,"empty-shot"));
+            openFile(fixture("RobotShot.abc"));
+            auto* workspace = findChild<QDialog*>("ShotWorkspace");
+            if (!workspace) { add("3D workspace opens from file",false); return results; }
+            auto* canvas=workspace->findChild<QOpenGLWidget*>("ShotCanvas");
+            auto* status=workspace->findChild<QLabel*>("ShotStatus");
+            auto* line=workspace->findChild<QSlider*>("ShotTimeline");
+            auto* frame=workspace->findChild<QSpinBox*>("ShotFrame");
+            auto* camera=workspace->findChild<QComboBox*>("ShotCamera");
+            auto* mode=workspace->findChild<QComboBox*>("ShotCompare");
+            auto* shift=workspace->findChild<QSpinBox*>("ShotOffset");
+            auto shot = [&](const char* label, bool ok) {
+                settlePlaybackInteraction(125);
+                // QWidget::grab can put an OpenGL surface behind or in front
+                // of its own overlays. Capture the resolved framebuffer once.
+                auto complete = workspace->grab();
+                const auto native = canvas->grabFramebuffer();
+                QPainter capture(&complete);
+                capture.drawImage(QRect(canvas->mapTo(workspace,QPoint()),canvas->size()),native);
+                capture.end();
+                const bool saved = complete.save(output.filePath(QString::fromLatin1(label)+".png")) &&
+                    native.save(output.filePath(QString::fromLatin1(label)+"_gl.png"));
+                add(QStringLiteral("Shot ") + label,ok && saved && canvas->isValid(),
+                    {{"info",status->text()},{"camera",camera->currentText()},{"frame",frame->value()},
+                     {"range",line->maximum()},{"mode",mode->currentIndex()}});
+            };
+            auto load = [&](const char* id,const char* file) {
+                auto* edit=workspace->findChild<QLineEdit*>(id);
+                edit->setText(fixture(file));
+                QMetaObject::invokeMethod(edit,"returnPressed");
+                settlePlaybackInteraction(100);
+                return until([&]{return !status->text().startsWith(QStringLiteral("读取"));});
+            };
+            shot("abc",until([&]{return line->maximum()==47 && camera->currentIndex()==1;}) &&
+                status->text().contains("17208") && status->text().contains("46.0 mm"));
+            auto* gate=workspace->findChild<QComboBox*>("ShotGate");
+            const auto nativeGate=canvas->grabFramebuffer();
+            gate->setCurrentIndex(5);
+            shot("vertical",gate->isEnabled() && until([&]{return canvas->grabFramebuffer()!=nativeGate &&
+                workspace->findChild<QPushButton*>("ShotScan")->isEnabled() &&
+                status->text().contains(QStringLiteral("画内顶点"));}) &&
+                std::abs(gate->currentData().toDouble()-9./16.)<1e-6);
+            line->setValue(14);
+            until([&]{return status->text().startsWith(QStringLiteral("15 / 48"));});
+            workspace->findChild<QPushButton*>("ShotAnchor")->click();
+            shot("anchor",haveMovie && until([&]{return status->text().contains(QStringLiteral("参考片第 33 帧"));}) &&
+                 shift->value()==18 && line->value()==14 && playback->currentFrame()==32);
+            bool loaded=load("ShotMovie","RobotPlate.mov");
+            line->setValue(23);
+            shot("paired",loaded && until([&]{return status->text().contains(QStringLiteral("参考片第 24 帧"));}) &&
+                mode->currentIndex()==1 && status->text().contains("49.4 mm"));
+            auto reference=canvas->grabFramebuffer();
+            mode->setCurrentIndex(2);shot("overlay",true);
+            mode->setCurrentIndex(3);shot("wipe",canvas->grabFramebuffer()!=reference);
+            auto* blend=workspace->findChild<QSlider*>("ShotBlend");
+            auto wipeDrag=[&](QEvent::Type kind,double fraction,Qt::MouseButton button,Qt::MouseButtons held) {
+                const QPointF where(canvas->width()*(.5+(fraction-.5)*.7),canvas->height()*.5);
+                QMouseEvent e(kind,where,canvas->mapToGlobal(where),button,held,Qt::NoModifier);
+                QApplication::sendEvent(canvas,&e);
+            };
+            wipeDrag(QEvent::MouseButtonPress,.5,Qt::LeftButton,Qt::LeftButton);
+            wipeDrag(QEvent::MouseMove,.83,Qt::NoButton,Qt::LeftButton);
+            wipeDrag(QEvent::MouseButtonRelease,.83,Qt::LeftButton,Qt::NoButton);
+            add("Wipe responds to a drag over the image",blend->value()>70 && blend->value()<90);
+            blend->setValue(20);
+            const auto twenty=canvas->grabFramebuffer();
+            blend->setValue(85);
+            const auto eighty=canvas->grabFramebuffer();
+            auto* safe=workspace->findChild<QCheckBox*>("ShotSafe");
+            safe->click();
+            add("Shot wipe position and safety guides redraw",twenty!=eighty && eighty!=canvas->grabFramebuffer());
+            safe->click();blend->setValue(60);
+            mode->setCurrentIndex(4);shot("plate_only",!blend->isEnabled());
+            mode->setCurrentIndex(3);
+            shift->setValue(3);
+            shot("offset",until([&]{return status->text().contains(QStringLiteral("参考片第 27 帧"));}));
+            line->setValue(47);
+            shot("out_of_range",until([&]{return status->text().contains(QStringLiteral("超出范围"));}));
+            shift->setValue(0);
+            mode->setCurrentIndex(1);
+            shot("end",until([&]{return status->text().contains(QStringLiteral("参考片第 48 帧"));}) &&
+                canvas->grabFramebuffer()!=reference && status->text().contains("53.0 mm"));
+            auto* outside=workspace->findChild<QCheckBox*>("ShotOutside");
+            outside->click();
+            settlePlaybackInteraction();
+            const auto mask=canvas->grabFramebuffer().convertToFormat(QImage::Format_RGB32);
+            int hot=0,cold=0;
+            for(int y=0;y<mask.height();++y) {
+                const auto* px=reinterpret_cast<const QRgb*>(mask.constScanLine(y));
+                for(int x=0;x<mask.width()/2;++x) {
+                    if (qRed(px[x])>180 && qGreen(px[x])<100 && qBlue(px[x])<40) ++hot;
+                    if (qBlue(px[x])>130 && qRed(px[x])>80 && qRed(px[x])<qBlue(px[x])) ++cold;
+                }
+            }
+            shot("outside",hot>500 && cold>100 && !mode->isEnabled() &&
+                status->text().contains(QStringLiteral("完全出框 17")));
+            outside->click();
+            add("Shot restores camera comparison after reviewing outside",mode->isEnabled() &&
+                mode->currentIndex()==1 && camera->currentIndex()==1 && frame->value()==48,{{"orange",hot},{"normal",cold}});
+            auto* scan=workspace->findChild<QPushButton*>("ShotScan");
+            auto* csv=workspace->findChild<QPushButton*>("ShotCsv");
+            auto* findings=workspace->findChild<QComboBox*>("ShotFindings");
+            auto* filter=workspace->findChild<QLineEdit*>("ShotMeshFilter");
+            scan->click();
+            const bool inspected=until([&]{return csv->isEnabled();});
+            shot("scan",inspected && !gate->isEnabled() && findings->count()>=3);
+            workspace->setProperty("automationCsv",output.filePath("framing.csv"));
+            csv->click();
+            QFile sheet(output.filePath("framing.csv"));
+            auto rows=sheet.open(QIODevice::ReadOnly) ? sheet.readAll().trimmed().split('\n') : QList<QByteArray>();
+            add("Shot 48 samples include start, paired time and 17 fully outside at end",
+                rows.size()==49 && rows[1].startsWith("1,1,35,0,") && rows[24].startsWith("24,24,35,0,") &&
+                rows[48].startsWith("48,48,35,17,") && rows[48].endsWith("mesh_out"),
+                {{"groups",findings->count()-1},{"last",QString::fromUtf8(rows.value(48))}});
+            if (findings->count()>1) {
+                findings->setCurrentIndex(1);
+                QMetaObject::invokeMethod(findings,"activated",Q_ARG(int,1));
+            }
+            const int firstFinding=1+findings->currentData().toInt();
+            shot("first_clip",findings->count()>1 && until([&]{
+                return frame->value()==firstFinding && status->text().contains(QStringLiteral("参考片第 %1 帧").arg(firstFinding));}));
+            auto* trail=workspace->findChild<QCheckBox*>("ShotTrajectory");
+            const auto* suggestions=filter->completer();
+            const bool named=suggestions && suggestions->filterMode()==Qt::MatchContains &&
+                suggestions->model()->rowCount()>=35;
+            filter->setText("Beacon");
+            const bool matched=until([&]{return scan->isEnabled() && status->text().contains(QStringLiteral("匹配 1 个"));});
+            scan->click();
+            const bool traced=until([&]{return csv->isEnabled() && trail && trail->isEnabled();});
+            workspace->setProperty("automationCsv",output.filePath("beacon.csv"));
+            csv->click();
+            line->setValue(23);
+            const bool position=until([&]{return status->text().contains(QStringLiteral("参考片第 24 帧"));});
+            const auto plain=canvas->grabFramebuffer();
+            if (trail) trail->click();
+            const auto plotted=canvas->grabFramebuffer();
+            const auto half=plotted.width()/2;
+            shot("trajectory",named && matched && traced && position &&
+                plain.copy(0,0,half,plotted.height())!=plotted.copy(0,0,half,plotted.height()) &&
+                plain.copy(half,0,half,plotted.height())!=plotted.copy(half,0,half,plotted.height()));
+            auto option=[&](const char* key,const QString& file=QString()) {
+                auto* options=workspace->findChild<QToolButton*>("ShotOptions");
+                if (!options || !options->menu()) return false;
+                QMetaObject::invokeMethod(options->menu(),"aboutToShow");
+                auto* command=options->findChild<QAction*>(key);
+                if (!command || !command->isEnabled()) return false;
+                workspace->setProperty("automationShotOutput",file);
+                command->trigger();
+                return true;
+            };
+            const bool still=option("ShotSaveStill",output.filePath("trajectory-proof.png"));
+            const QImage proof(output.filePath("trajectory-proof.png"));
+            add("Export viewport and frame legend to PNG",still && !proof.isNull() &&
+                proof.width()==plotted.width() && proof.height()>plotted.height() &&
+                proof.copy(0,0,proof.width(),plotted.height()).convertToFormat(QImage::Format_RGB32)==
+                    plotted.convertToFormat(QImage::Format_RGB32));
+            mode->setCurrentIndex(2);
+            line->setValue(33);
+            shot("path_overlay",until([&]{return status->text().contains(QStringLiteral("参考片第 34 帧"));}) &&
+                trail && trail->isChecked());
+            mode->setCurrentIndex(1);
+            filter->setText("NO_MATCH");
+            const bool reset=!csv->isEnabled() && !findings->isEnabled() && until([&]{return scan->isEnabled();});
+            scan->click();
+            add("Shot object filter detects no matches and clears stale data",reset && trail && !trail->isChecked() &&
+                until([&]{return csv->isEnabled();}) && findings->itemText(1).contains(QStringLiteral("没有匹配")));
+            filter->clear();
+            until([&]{return scan->isEnabled();});
+            scan->click();scan->click();
+            add("Shot cancellation releases model reader",until([&]{return scan->text()==QStringLiteral("扫描全片");}) &&
+                !csv->isEnabled() && !findings->isEnabled());
+            auto* rate=workspace->findChild<QDoubleSpinBox*>("ShotRate");
+            rate->setValue(48.);
+            add("Shot sample rate keeps real duration",line->maximum()==94 && line->value()==66 &&
+                until([&]{return scan->isEnabled() && status->text().contains(QStringLiteral("参考片第 34 帧"));}) &&
+                !csv->isEnabled());
+            rate->setValue(24.);
+            settlePlaybackInteraction(180);
+            loaded=load("ShotModel","RobotShot.fbx");
+            frame->setValue(24);
+            shot("fbx",loaded && until([&]{return status->text().contains(QStringLiteral("参考片第 24 帧"));}) &&
+                camera->currentText().contains("Shot_Cam") && status->text().contains("49.4 mm"));
+            loaded=load("ShotModel","Sleeve.fbx");
+            line->setValue(0);
+            settlePlaybackInteraction(180);
+            const auto straight=canvas->grabFramebuffer();
+            line->setValue(18);
+            shot("skin",loaded && until([&]{return status->text().contains(QStringLiteral("参考片第 19 帧"));}) &&
+                line->maximum()==23 && camera->currentText().contains("OffsetCamera") && canvas->grabFramebuffer()!=straight);
+            loaded=load("ShotModel","ArmOnly.abc") && load("ShotCameraFile","CameraOnly.abc");
+            line->setValue(23);
+            shot("separate",loaded && until([&]{return status->text().contains(QStringLiteral("参考片第 24 帧"));}) &&
+                camera->currentText().contains("Shot_Cam"));
+            workspace->findChild<QCheckBox*>("ShotWire")->click();
+            mode->setCurrentIndex(2);
+            shot("wire",canvas->grabFramebuffer()!=reference);
+            auto* play=workspace->findChild<QPushButton*>("ShotPlay");
+            line->setValue(0);
+            play->click();
+            const bool advanced=until([&]{return frame->value()>=5 && status->text().contains(QStringLiteral("参考片第"));});
+            if (play->text()==QStringLiteral("暂停")) play->click();
+            settlePlaybackInteraction(130);
+            const int held=frame->value();
+            settlePlaybackInteraction(180);
+            add("Shot playback advances and pause holds",advanced && held==frame->value() && held>1);
+            workspace->findChild<QPushButton*>("ShotPrevious")->click();
+            const bool stepped=frame->value()==held-1;
+            workspace->findChild<QPushButton*>("ShotNext")->click();
+            workspace->findChild<QPushButton*>("ShotCenter")->click();
+            shot("free",stepped && frame->value()==held && camera->currentIndex()==0);
+            load("ShotModel","Invalid.abc");
+            add("Shot malformed archive keeps the previous model",status->text().contains(QStringLiteral("未替换")) &&
+                workspace->findChild<QLineEdit*>("ShotModel")->text().endsWith("ArmOnly.abc"));
+            loaded=load("ShotModel","Triangle.obj");
+            shot("obj",loaded && status->text().contains(QStringLiteral("1 个三角形")));
+            auto* modelField=workspace->findChild<QLineEdit*>("ShotModel");
+            auto* lensField=workspace->findChild<QLineEdit*>("ShotCameraFile");
+            auto* movieField=workspace->findChild<QLineEdit*>("ShotMovie");
+            auto pick=[&](const char* key,const char* file) {
+                workspace->setProperty("automationShotFile",fixture(file));
+                auto* button=workspace->findChild<QPushButton*>(key);
+                if (!button || !button->isEnabled()) return false;
+                button->click();
+                return until([&]{return !status->text().startsWith(QStringLiteral("读取"));});
+            };
+            const bool invalidLens=pick("ShotOpenCamera","Triangle.obj");
+            add("Reject empty camera selection without losing pose",invalidLens &&
+                lensField->text().endsWith("CameraOnly.abc") && status->text().contains(QStringLiteral("未替换")));
+            auto detach=[&](QLineEdit* field) {
+                field->clear();
+                QMetaObject::invokeMethod(field,"returnPressed");
+                settlePlaybackInteraction(160);
+            };
+            detach(lensField);
+            detach(movieField);
+            const bool detached=camera->count()==1 && !mode->isEnabled() && !shift->isEnabled();
+            const bool viaPicker=pick("ShotOpenModel","ArmOnly.abc") && pick("ShotOpenCamera","CameraOnly.abc") &&
+                pick("ShotOpenMovie","RobotPlate.mov");
+            add("Three source pickers, detach and reload",detached && viaPicker && until([&]{
+                return camera->currentText().contains("Shot_Cam") && line->maximum()==47 &&
+                    status->text().contains("17208") && status->text().contains(QStringLiteral("参考片第 1 帧"));}));
+            auto bundle=[&](QWidget* target,bool cameraFirst) {
+                detach(lensField);detach(movieField);detach(modelField);
+                QMimeData mime;
+                const auto a=QUrl::fromLocalFile(fixture("ArmOnly.abc"));
+                const auto b=QUrl::fromLocalFile(fixture("CameraOnly.abc"));
+                mime.setUrls({QUrl::fromLocalFile(fixture("RobotPlate.mov")),cameraFirst ? b : a,cameraFirst ? a : b});
+                QDragEnterEvent enter(target->rect().center(),Qt::CopyAction,&mime,Qt::LeftButton,Qt::NoModifier);
+                QApplication::sendEvent(target,&enter);
+                QDropEvent drop(QPointF(target->rect().center()),Qt::CopyAction,&mime,Qt::LeftButton,Qt::NoModifier);
+                QApplication::sendEvent(target,&drop);
+                return enter.isAccepted() && drop.isAccepted() && until([&]{
+                    return modelField->text().endsWith("ArmOnly.abc") && lensField->text().endsWith("CameraOnly.abc") &&
+                        movieField->text().endsWith("RobotPlate.mov") && camera->currentText().contains("Shot_Cam") &&
+                        status->text().contains(QStringLiteral("参考片第 1 帧")) && status->text().contains("17208");
+                });
+            };
+            add("Main viewer drop loads MOV then external camera and geometry",bundle(viewer,true));
+            add("3D inspector drop loads MOV then geometry and external camera",bundle(workspace,false));
+            detach(lensField);
+            const bool dense=pick("ShotOpenModel","DenseSurface.obj") && until([&]{return status->text().contains("293378");});
+            const auto firstDense=canvas->grabFramebuffer();
+            QElapsedTimer clock;clock.start();
+            for (int i=0;i<240;++i) line->setValue(i*7%48);
+            line->setValue(41);
+            const qint64 issueMs=clock.elapsed();
+            const bool denseResult=until([&]{return status->text().contains(QStringLiteral("参考片第 42 帧"));});
+            const auto lastDense=canvas->grabFramebuffer();
+            const int split=lastDense.width()/2;
+            add("Dense static mesh survives scrub burst with latest MOV frame",dense && denseResult &&
+                firstDense.copy(0,0,split,lastDense.height())==lastDense.copy(0,0,split,lastDense.height()) &&
+                firstDense.copy(split,0,split,lastDense.height())!=lastDense.copy(split,0,split,lastDense.height()) &&
+                line->value()==41 && issueMs<1000 && saveWidget(workspace,"dense"),
+                {{"requests",241},{"issueMs",issueMs},{"elapsedMs",clock.elapsed()},{"status",status->text()}});
+            // Copy the synthetic sources, then relocate the entire bundle.
+            QDir bundleDir(output.filePath("review-assets"));
+            QDir movedDir(output.filePath(QStringLiteral("移动后")));
+            output.mkpath(bundleDir.path());output.mkpath(movedDir.path());
+            bool copied=true;
+            for (const auto* name : {"RobotShot.abc","RobotPlate.mov","CameraOnly.abc"}) {
+                copied=QFile::copy(fixture(name),bundleDir.filePath(name)) && copied;
+                copied=QFile::copy(fixture(name),movedDir.filePath(name)) && copied;
+            }
+            auto loadAsset=[&](const char* key,const char* name) {
+                workspace->setProperty("automationShotFile",bundleDir.filePath(name));
+                workspace->findChild<QPushButton*>(key)->click();
+                return until([&]{return !status->text().startsWith(QStringLiteral("读取")) &&
+                    status->text().contains(QStringLiteral("三角形"));});
+            };
+            workspace->findChild<QCheckBox*>("ShotWire")->setChecked(false);
+            const bool sources=copied && loadAsset("ShotOpenModel","RobotShot.abc") &&
+                loadAsset("ShotOpenMovie","RobotPlate.mov");
+            line->setValue(23);
+            filter->setText("Beacon");
+            const bool ready=sources && until([&]{return status->text().contains(QStringLiteral("参考片第 24 帧")) &&
+                status->text().contains(QStringLiteral("匹配 1 个"));});
+            const QString demo=bundleDir.filePath("RobotReview.cgshot");
+            add("Save portable camera and plate setup",ready && option("ShotSaveSetup",demo) &&
+                QFileInfo(demo).size()>100 && status->text().contains(QStringLiteral("已保存")));
+            const bool ext=loadAsset("ShotOpenCamera","CameraOnly.abc");
+            const bool setUnits=option("ShotUnits2") && until([&]{return scan->isEnabled();});
+            auto* sourceClock=workspace->findChild<QAction*>("ShotSceneTime");
+            const auto scaled=canvas->grabFramebuffer();
+            bool allUnits=setUnits && option("ShotSceneTime");
+            for (const auto* key : {"ShotUnits1","ShotUnits3","ShotUnits4","ShotUnits5","ShotUnits6","ShotUnits0"})
+                allUnits=option(key) && until([&]{return scan->isEnabled();}) && allUnits;
+            add("External camera timeline and scale choices update projection",ext && allUnits && sourceClock &&
+                sourceClock->isChecked() && canvas->grabFramebuffer()!=scaled);
+            mode->setCurrentIndex(3);blend->setValue(47);line->setValue(17);shift->setValue(3);
+            const auto local=bundleDir.filePath("Offset.cgshot");
+            const auto moved=movedDir.filePath("Offset.cgshot");
+            const bool offsetReady=until([&]{return status->text().contains(QStringLiteral("参考片第 21 帧"));});
+            const bool wrote=offsetReady && option("ShotSaveSetup",local) && QFile::copy(local,moved);
+            QFile layoutFile(moved);
+            const auto json=layoutFile.open(QIODevice::ReadOnly) ? layoutFile.readAll() : QByteArray();
+            layoutFile.close();
+            shift->setValue(0);mode->setCurrentIndex(1);line->setValue(4);filter->clear();
+            detach(lensField);
+            const bool openedSetup=option("ShotLoadSetup",moved);
+            const bool relocated=until([&]{return modelField->text().contains(QStringLiteral("移动后")) &&
+                status->text().contains(QStringLiteral("参考片第 21 帧"));});
+            add("Relocate setup with external camera, MOV offset and wipe",wrote && openedSetup && relocated &&
+                !json.contains(fixtureRoot.toUtf8()) && !json.contains(":/") && !json.contains("../") &&
+                frame->value()==18 && shift->value()==3 && blend->value()==47 && mode->currentIndex()==3 &&
+                filter->text()=="Beacon" && sourceClock->isChecked() && lensField->text().endsWith("CameraOnly.abc"));
+            auto badSetup=[&](const QString& file) {
+                QFile damaged(movedDir.filePath("bad.cgshot"));
+                auto obj=QJsonDocument::fromJson(json).object();
+                obj["model"]=file;
+                if (!damaged.open(QIODevice::WriteOnly) || damaged.write(QJsonDocument(obj).toJson())<=0) return false;
+                damaged.close();
+                openFile(damaged.fileName());
+                return until([&]{return status->text().contains(QStringLiteral("未替换"));}) &&
+                    frame->value()==18 && modelField->text().endsWith("RobotShot.abc") && shift->value()==3;
+            };
+            add("Broken or nonlocal setup keeps the previous comparison",badSetup("missing.abc") &&
+                badSetup("../review-assets/RobotShot.abc") && badSetup(fixture("RobotShot.abc")));
+            openFile(demo);
+            const bool restoredDemo=until([&]{return lensField->text().isEmpty() &&
+                status->text().contains(QStringLiteral("参考片第 24 帧"));});
+            shot("reopened",restoredDemo && mode->currentIndex()==1 && filter->text()=="Beacon");
+            const int mainFrame=playback->currentFrame();
+            canvas->setFocus();
+            playbackInteractionKey(canvas,Qt::Key_Home);
+            const bool home=line->value()==0;
+            playbackInteractionKey(canvas,Qt::Key_Right);
+            const bool next=line->value()==1;
+            playbackInteractionKey(canvas,Qt::Key_Left);
+            const bool prev=line->value()==0;
+            playbackInteractionKey(canvas,Qt::Key_Space);
+            const bool advancedByKey=until([&]{return line->value()>2;});
+            playbackInteractionKey(canvas,Qt::Key_Space);
+            const bool pausedByKey=play->text()==QStringLiteral("播放");
+            playbackInteractionKey(canvas,Qt::Key_End);
+            add("3D local Space Left Right Home End preserve player position",home && next && prev &&
+                advancedByKey && pausedByKey && line->value()==47 && playback->currentFrame()==mainFrame,
+                {{"home",home},{"next",next},{"previous",prev},{"play",advancedByKey},{"paused",pausedByKey}});
+            workspace->close();
+            settlePlaybackInteraction();
+            add("Shot tools preserve main timeline",playback->isValid() && original==playback->currentPath());
+        }
+#endif
+        if (runPart("color")) {
+            bool ready=media("Channels.exr");
+            auto* grade=_p->ocioManager.get();
+            grade->setEnabled(false);
+            grade->setExposure(0.f);grade->setGamma(1.f);
+            auto* view=viewer->viewport();
+            auto center=[&](const QString& name) {
+                const auto image=view->grabFramebuffer();
+                if (image.isNull()) return QColor();
+                image.save(output.filePath(name+".png"));
+                return image.pixelColor(image.width()/2,image.height()/2);
+            };
+            const auto color=center("rgb-original");
+            add("Open RGBA floating point reference",ready && color.red()>color.green() && color.green()>color.blue(),
+                {{"color",color.name()}});
+            for (const auto& id:QList<QPair<QByteArray,int>>{{"ChannelR",191},{"ChannelG",115},
+                {"ChannelB",32},{"ChannelA",128},{"ChannelR",191}}) {
+                const bool triggered=action(id.first.constData());
+                const auto c=center(id.first);
+                const bool grey=std::abs(c.red()-c.blue())<3 && std::abs(c.red()-c.green())<3;
+                add(QStringLiteral("Native grayscale ")+id.first,triggered && grey && std::abs(c.red()-id.second)<=3,
+                    {{"color",c.name()},{"expected",id.second},{"label",viewer->inspectionLabel()}});
+            }
+            add("Restore RGB after channel inspection",action("ChannelRGB") && center("restore")==color);
+            const bool showWhite=action("MatteWhite");
+            const auto white=center("matte-white");
+            const bool checker=action("MatteCheckers");
+            const auto checks=view->grabFramebuffer();
+            const auto checkA=checks.pixelColor(checks.width()/2,checks.height()/2);
+            const auto checkB=checks.pixelColor(checks.width()/2+qRound(18*view->devicePixelRatioF()),checks.height()/2);
+            add("EXR associated RGB and white background preserve alpha",showWhite && std::abs(color.red()-191)<4 &&
+                std::abs(color.green()-115)<4 && std::abs(color.blue()-32)<4 && white.red()>250 &&
+                std::abs(white.blue()-160)<4,{{"black",color.name()},{"white",white.name()}});
+            add("Checker remains visible through matte",checker && checkA!=checkB &&
+                checks.save(output.filePath("matte-checkers.png")),{{"a",checkA.name()},{"b",checkB.name()}});
+            const bool alphaTest=action("ChannelA");
+            const auto alpha=center("matte-alpha");
+            const bool opaque=action("MatteOpaque");
+            add("Single channel ignores background and raw RGB can suppress alpha",alphaTest && opaque &&
+                std::abs(alpha.red()-128)<=2 && center("matte-raw")==color && action("MatteBlack") && center("matte-reset")==color);
+            action("MatteWhite");
+            ready=media("LightPasses.exr");
+            grade->setEnabled(false);
+            auto* passes=viewer->findChild<QMenu*>("ViewLayersMenu");
+            if (passes) QMetaObject::invokeMethod(passes,"aboutToShow");
+            const auto player=playback->player();
+            const int layers=player ? int(player->getIOInfo().video.size()) : 0;
+            add("Multi-layer EXR offers real passes",ready && layers>=6 && passes && passes->isEnabled(),
+                {{"count",layers},{"label",viewer->inspectionLabel()}});
+            const auto* matteReset=viewer->findChild<QAction*>("MatteBlack");
+            add("New media clears transient background",matteReset && matteReset->isChecked());
+            saveWidget(this,"exr-overview");
+            const auto base=center("composite");
+            if (passes && passes->isEnabled() && action("LayerSearch")) {
+                auto* browser=viewer->findChild<QDialog*>("ViewLayerBrowser");
+                auto* filter=browser ? browser->findChild<QLineEdit*>("LayerFilter") : nullptr;
+                auto* list=browser ? browser->findChild<QListWidget*>("LayerList") : nullptr;
+                if (!list || !filter) { add("Layer search available",false);return results; }
+                filter->setText(QStringLiteral("Key"));
+                saveWidget(browser,"layer-browser");
+                const int selected=list->currentRow();
+                QMetaObject::invokeMethod(filter,"returnPressed");
+                settlePlaybackInteraction(420);
+                const auto key=center("key-only");
+                add("Filter and isolate key light",selected>0 && player->getVideoLayer()==selected &&
+                    key!=base && key.red()>key.green() && key.green()>key.blue(),
+                    {{"index",selected},{"color",key.name()},{"base",base.name()},{"label",viewer->inspectionLabel()}});
+                filter->setText(QStringLiteral("nonexistent"));
+                QMetaObject::invokeMethod(filter,"returnPressed");
+                add("Empty filter leaves layer untouched",player->getVideoLayer()==selected);
+                action("MatteCheckers");
+                grade->setEnabled(true);
+                filter->setText(QStringLiteral("normal"));
+                QMetaObject::invokeMethod(filter,"returnPressed");
+                settlePlaybackInteraction(300);
+                auto* matteMenu=viewer->findChild<QMenu*>("ViewMatteMenu");
+                add("Data layer bypass preserves color preference",grade->isEnabled() && matteMenu && !matteMenu->isEnabled() &&
+                    viewer->inspectionLabel().contains(QStringLiteral("数据层")),{{"label",viewer->inspectionLabel()}});
+                browser->close(); settlePlaybackInteraction();
+                const bool previous=action("LayerPrev"), next=action("LayerNext");
+                grade->setEnabled(false);
+                const bool restored=action("LayerMain");
+                const auto* checksOn=viewer->findChild<QAction*>("MatteCheckers");
+                add("Resume the chosen RGB background after viewing data",matteMenu && matteMenu->isEnabled() &&
+                    checksOn && checksOn->isChecked() && action("MatteBlack"));
+                settlePlaybackInteraction(320);
+                add("Restore main layer after browsing",previous && next && restored && player->getVideoLayer()==0 &&
+                    center("main-return")==base);
+                if (action("LayerMix")) {
+                    auto* mix=viewer->findChild<QDialog*>("LightMixer");
+                    auto* status=mix ? mix->findChild<QLabel*>("MixStatus") : nullptr;
+                    if (!status) {add("Light mixer opens",false);return results;}
+                    auto done=[&]{return until([&]{return !status->text().contains(QStringLiteral("正在"));});};
+                    bool ok=done();
+                    const auto start=status->text();
+                    auto* preview=mix->findChild<QWidget*>("LightPreview");
+                    auto full=preview->grab().toImage();
+                    add("Additive lighting preserves HDR before display",ok && start.contains(QStringLiteral("3 层")) &&
+                        start.contains(QStringLiteral("1.20")) && saveWidget(mix,"light-mix"),{{"text",start}});
+                    auto* pin=mix->findChild<QPushButton*>("MixPin");
+                    auto* compare=mix->findChild<QPushButton*>("MixCompare");
+                    auto* split=mix->findChild<QSlider*>("MixWipe");
+                    auto io=[&](const char* id,const QString& name) {
+                        mix->setProperty("automationMixFile",output.filePath(name));
+                        auto* button=mix->findChild<QPushButton*>(id);
+                        if (!button || !button->isEnabled()) return false;
+                        button->click();return true;
+                    };
+                    const bool savedOriginal=io("MixExport","full-mix.png");
+                    if (pin) pin->click();
+                    auto* solo=mix->findChild<QPushButton*>("MixSolo"+QString::number(selected));
+                    auto* ev=mix->findChild<QDoubleSpinBox*>("MixEV"+QString::number(selected));
+                    if (solo && ev && compare && split) {
+                        compare->setChecked(false);
+                        solo->click();
+                        done();
+                        const auto isolated=status->text();
+                        auto keyImage=preview->grab().toImage();
+                        ev->setValue(1.);
+                        done();
+                        const auto doubled=status->text();
+                        add("Solo and one stop gain in scene linear",full!=keyImage && keyImage!=preview->grab().toImage() &&
+                            isolated.contains("0.80") && doubled.contains("1.60") && saveWidget(mix,"light-key"),
+                            {{"solo",isolated},{"doubled",doubled}});
+                        compare->click();
+                        split->setValue(28);
+                        const auto part=preview->grab().toImage();
+                        split->setValue(50);
+                        add("Freeze light A and wipe over current mix B",solo->text()==QStringLiteral("独显中") &&
+                            compare->text()==QStringLiteral("结束对比") && part!=preview->grab().toImage() &&
+                            split->isEnabled() && saveWidget(mix,"light-wipe"));
+                        const bool savedKey=io("MixExport","key-mix.png");
+                        const QImage a(output.filePath("full-mix.png")),b(output.filePath("key-mix.png"));
+                        add("Export displayed mix without reference or badges",savedOriginal && savedKey &&
+                            a.size()==QSize(512,288) && a.size()==b.size() && a!=b && b.pixelColor(256,144).red()>244 &&
+                            b.pixelColor(256,144).blue()<30);
+                        compare->click();
+                        const bool wrote=io("MixSave","key.cglight");
+                        QFile saved(output.filePath("key.cglight"));
+                        const auto raw=saved.open(QIODevice::ReadOnly) ? saved.readAll() : QByteArray();
+                        QFile bad(output.filePath("broken.cglight"));
+                        const auto invalid=QByteArray(raw).replace("Fill","DifferentFill");
+                        const bool staged=bad.open(QIODevice::WriteOnly) && bad.write(invalid)==invalid.size();
+                        bad.close();
+                        add("Reject unmatched light names without partial changes",wrote && staged && !raw.isEmpty() &&
+                            !raw.contains(fixtureRoot.toUtf8()) && io("MixLoad","broken.cglight") &&
+                            status->text().contains(QStringLiteral("不匹配")) && ev->value()==1. && solo->isChecked());
+                    } else add("Key light controls available",false);
+                    mix->findChild<QPushButton*>("MixReset")->click();
+                    done();
+                    add("Reset exact additive preview",status->text()==start && full==preview->grab().toImage());
+                    const auto lights=mix->findChildren<QCheckBox*>();
+                    for (auto* box:lights) box->setChecked(false);
+                    const bool none=done() && status->text().contains(QStringLiteral("至少一层"));
+                    for (auto* box:lights) box->setChecked(true);
+                    add("Disable all passes and recover mix",none && done() && status->text()==start);
+                    QPointer<QDialog> previousMix=mix;
+                    mix->close();
+                    if (previousMix) QCoreApplication::sendPostedEvents(previousMix,QEvent::DeferredDelete);
+                    settlePlaybackInteraction();
+                } else add("Open light mixer",false);
+            } else add("Layer browser opens",false);
+            ready=media("FloatLighting.exr");
+            grade->setEnabled(false);
+            if (passes) QMetaObject::invokeMethod(passes,"aboutToShow");
+            const bool openedFloat=action("LayerMix");
+            auto* floating=viewer->findChild<QDialog*>("LightMixer");
+            auto* floatStats=floating ? floating->findChild<QLabel*>("MixStatus") : nullptr;
+            const bool floatReady=floatStats && until([&]{return !floatStats->text().contains(QStringLiteral("正在"));});
+            add("Float32 light passes preserve linear energy",ready && openedFloat && floatReady &&
+                floatStats->text().contains("1.20") && saveWidget(floating,"light-float"),
+                {{"display",floatStats ? floatStats->text() : QString()}});
+            if (floating) {
+                floating->setProperty("automationMixFile",output.filePath("key.cglight"));
+                floating->findChild<QPushButton*>("MixLoad")->click();
+                const bool key=until([&]{return !floatStats->text().contains(QStringLiteral("正在"));});
+                add("Restore half precision recipe on float32 by layer name",key && floating->isVisible() &&
+                    floatStats->text().contains("1.60") && floatStats->text().contains(QStringLiteral("1 层")) &&
+                    saveWidget(floating,"light-recipe"),{{"readout",floatStats->text()}});
+                floating->close();settlePlaybackInteraction();
+            }
+            const auto previous=grade->previewTransformSettings();
+            auto* menu=viewer->findChild<QMenu*>("ViewTransformChoice0");
+            if (menu) QMetaObject::invokeMethod(menu,"aboutToShow");
+            bool changed=false;
+            if (menu) for (auto* a : menu->actions()) if (a->data().toString()!=previous.input) {
+                a->trigger();
+                changed = grade->isEnabled() && grade->currentInput()==a->data().toString();
+                break;
+            }
+            auto bad=grade->previewTransformSettings();
+            const auto valid=bad.input;
+            bad.input=QStringLiteral("__invalid_space_for_smoke__");
+            QString reason;
+            const bool rejected=!grade->applyConfiguration(bad,&reason);
+            add("OCIO quick switch validates complete transform",changed && rejected &&
+                !reason.isEmpty() && grade->currentInput()==valid,{{"input",valid},{"error",reason}});
+            bool validMenus=true;
+            for (int kind : {1,2}) {
+                auto* pick=viewer->findChild<QMenu*>(QStringLiteral("ViewTransformChoice%1").arg(kind));
+                if (!pick) { validMenus=false;continue; }
+                QMetaObject::invokeMethod(pick,"aboutToShow");
+                QAction* selected=nullptr;
+                for (auto* row : pick->actions()) {
+                    if (!row->isEnabled() || row->data().toString().isEmpty()) continue;
+                    selected=row;
+                    if (!row->isChecked()) break;
+                }
+                if (!selected) {validMenus=false;continue;}
+                const auto choice=selected->data().toString();
+                selected->trigger();
+                validMenus=validMenus && (kind==1 ? grade->currentDisplay() : grade->currentView())==choice &&
+                    grade->availableViews(grade->currentDisplay()).contains(grade->currentView());
+            }
+            add("Display and view submenus keep a valid OCIO route",validMenus);
+            grade->applyConfiguration(previous);
+            grade->setExposure(1.0f);
+            grade->setGamma(1.3f);
+            add("Reset display grade",action("ViewResetGrade") && grade->exposure()==0.f && grade->gamma()==1.f);
+            ready=media("RobotPlate.mov");
+            add("Movie clears EXR passes",ready && !passes->isEnabled() && viewer->inspectionLabel().contains("RGB"));
+        }
+        if (runPart("ocio")) {
+            auto* grade=_p->ocioManager.get();
+            const auto original=grade->previewTransformSettings();
+            const auto ev=grade->exposure(),gamma=grade->gamma();
+            auto dialog=[&](const std::function<void(QDialog*)>& test) {
+                bool found=false;
+                QTimer::singleShot(0,this,[&] {
+                    auto* dlg=findChild<QDialog*>("OcioDisplayDialog");
+                    if (!dlg) {
+                        if (auto* modal=qobject_cast<QDialog*>(QApplication::activeModalWidget())) modal->reject();
+                        return;
+                    }
+                    found=true;
+                    test(dlg);
+                    if (dlg->isVisible()) dlg->reject();
+                });
+                grade->showSettings(this);
+                return found;
+            };
+            const bool modal=dialog([&](QDialog* dlg) {
+                auto* enabled=dlg->findChild<QCheckBox*>("ocioEnabled");
+                auto* input=dlg->findChild<QComboBox*>("ocioInput");
+                auto* view=dlg->findChild<QComboBox*>("ocioView");
+                auto* display=dlg->findChild<QComboBox*>("ocioDisplay");
+                auto* ok=dlg->findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Ok);
+                enabled->setChecked(true);
+                const auto before=view->currentText();
+                bool views=view->count()>0;
+                for (int i=0;i<display->count();++i) {
+                    if (i==display->currentIndex()) continue;
+                    const auto supported=grade->availableViews(display->itemText(i));
+                    if (supported.contains(before)) {
+                        display->setCurrentIndex(i);
+                        views=views && view->currentText()==before;
+                        break;
+                    }
+                }
+                add("OCIO preserves supported view and uses substring search",views && input->isEditable() &&
+                    input->completer()->filterMode()==Qt::MatchContains && saveWidget(dlg,"ocio"));
+                input->setEditText("__missing_space__");
+                ok->click();
+                auto* error=dlg->findChild<QLabel*>("ocioConfigError");
+                add("OCIO invalid input keeps dialog open",dlg->isVisible() && !error->text().isEmpty() &&
+                    grade->currentInput()==original.input);
+                dlg->setProperty("automationOcioPath",fixture("missing.ocio"));
+                dlg->findChild<QPushButton*>("ocioBrowse")->click();
+                add("OCIO missing configuration shows error",!error->text().isEmpty() &&
+                    grade->currentConfigPath()==original.configPath && saveWidget(dlg,"ocio-error"));
+                dlg->findChild<QPushButton*>("ocioBuiltin")->click();
+                const auto* path=dlg->findChild<QLineEdit*>("ocioConfigPath");
+                add("OCIO builtin recovers all controls before applying",path && path->text().startsWith("ocio://") &&
+                    error->text().isEmpty() && input->findText(input->currentText())>=0 &&
+                    !view->currentText().isEmpty() && !display->currentText().isEmpty() && saveWidget(dlg,"ocio-recovered"),
+                    {{"error",error->text()},{"input",input->currentText()}});
+                dlg->reject();
+            });
+            add("OCIO cancel retains published transform",modal && grade->currentInput()==original.input &&
+                grade->currentView()==original.view && grade->isEnabled()==original.enabled);
+            dialog([&](QDialog* dlg){
+                dlg->findChild<QCheckBox*>("ocioEnabled")->setChecked(false);
+                auto* gain=dlg->findChild<QDoubleSpinBox*>("ocioExposure");
+                auto* power=dlg->findChild<QDoubleSpinBox*>("ocioGamma");
+                gain->setValue(2.5); power->setValue(1.5);
+                dlg->findChild<QPushButton*>("ocioResetGrade")->click();
+                add("OCIO off allows independent exposure gamma and reset",gain->isEnabled() && power->isEnabled() &&
+                    gain->value()==0. && power->value()==1. && saveWidget(dlg,"ocio-off"));
+                gain->setValue(.75); power->setValue(1.25);
+                dlg->findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Ok)->click();
+            });
+            add("OCIO off applies display grade without changing the color space",!grade->isEnabled() &&
+                grade->exposure()==.75f && grade->gamma()==1.25f && grade->currentInput()==original.input);
+            dialog([&](QDialog* dlg){
+                dlg->findChild<QCheckBox*>("ocioEnabled")->setChecked(true);
+                dlg->findChild<QPushButton*>("ocioBuiltin")->click();
+                const auto expected=dlg->findChild<QComboBox*>("ocioInput")->currentText();
+                dlg->findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Ok)->click();
+                add("Apply valid builtin color transform transaction",dlg->result()==QDialog::Accepted &&
+                    grade->isEnabled() && grade->currentConfigPath().startsWith("ocio://") &&
+                    grade->currentInput()==expected && grade->availableViews(grade->currentDisplay()).contains(grade->currentView()));
+            });
+            grade->applyConfiguration(original);
+            grade->setExposure(ev); grade->setGamma(gamma);
+        }
+        if (runPart("scope")) {
+            if (QFileInfo(playback->currentPath()).fileName()!="RobotPlate.mov") media("RobotPlate.mov");
+            playback->pause();
+            playback->seekToFrame(6);
+            settlePlaybackInteraction(350);
+            bool ok=action("ViewFrameScope");
+            auto* dlg=viewer->findChild<QDialog*>("FrameScope");
+            auto* pin=dlg ? dlg->findChild<QPushButton*>("ScopePin") : nullptr;
+            if (ok && pin) {
+                dlg->findChild<QComboBox*>("ScopeMode")->setCurrentIndex(1);
+                auto* pixels=dlg->findChild<QWidget*>("FrameInspectionCanvas");
+                auto* readout=dlg->findChild<QLabel*>("ScopeRGB");
+                const QPoint pos=pixels->rect().center();
+                QMouseEvent move(QEvent::MouseMove,QPointF(pos),QPointF(pixels->mapToGlobal(pos)),
+                    Qt::NoButton,Qt::NoButton,Qt::NoModifier);
+                QApplication::sendEvent(pixels,&move);
+                add("Display sampler and luminance warning",readout && readout->text().contains('#') &&
+                    dlg->findChild<QLabel*>("ScopeStats")->text().contains('%') && saveWidget(dlg,"scope-warning"));
+                pin->click();
+                saveWidget(dlg,"scope-pin");
+                QPointer<QDialog> closed=dlg;
+                dlg->close();
+                if (closed) QCoreApplication::sendPostedEvents(closed,QEvent::DeferredDelete);
+                settlePlaybackInteraction();
+                playback->seekToFrame(28);settlePlaybackInteraction(350);
+                action("ViewFrameScope");
+                dlg=viewer->findChild<QDialog*>("FrameScope");
+                auto* modes=dlg ? dlg->findChild<QComboBox*>("ScopeMode") : nullptr;
+                if (!modes) { add("Frame refresh",false);return results; }
+                auto* screen=dlg->findChild<QWidget*>("FrameInspectionCanvas");
+                const auto capture=screen->grab().toImage();
+                const auto label=dlg->findChild<QLabel*>("ScopeHeader")->toolTip();
+                add("Pin and wipe between two different frames",!closed && dlg->isVisible() &&
+                    modes->count()==4 && modes->currentIndex()==2 && label.contains(QStringLiteral("第 29 帧")) &&
+                    label.contains(QStringLiteral("第 7 帧")) && saveWidget(dlg,"scope-wipe"),{{"pair",label}});
+                modes->setCurrentIndex(3);
+                const auto heat=screen->grab().toImage();
+                int highlighted=0;
+                for (int y=0;y<heat.height();y+=4)
+                    for (int x=0;x<heat.width();x+=4)
+                        if (heat.pixelColor(x,y).red()>70) ++highlighted;
+                add("Show difference heatmap",capture!=heat && highlighted>500 && saveWidget(dlg,"scope-heat"),
+                    {{"highlightedSamples",highlighted}});
+                QPointer<QDialog> previousScope=dlg;
+                const auto previousImage=screen->grab().toImage();
+                const auto previousPosition=dlg->geometry();
+                const auto previousWave=dlg->findChild<QLabel*>("ScopeWaveform")->pixmap().toImage();
+                playback->seekToFrame(15);
+                settlePlaybackInteraction(400);
+                dlg->findChild<QPushButton*>("ScopeRefresh")->click();
+                settlePlaybackInteraction();
+                dlg=viewer->findChild<QDialog*>("FrameScope");
+                const auto* info=dlg ? dlg->findChild<QLabel*>("ScopeHeader") : nullptr;
+                const auto titles=info ? info->toolTip() : QString();
+                add("Refresh scope in place with pinned reference",previousScope && previousScope==dlg &&
+                    dlg->isVisible() && viewer->findChildren<QDialog*>("FrameScope").size()==1 &&
+                    previousPosition==dlg->geometry() && modes->count()==4 && modes->currentIndex()==3 &&
+                    titles.contains(QStringLiteral("第 16 帧")) && titles.contains(QStringLiteral("第 7 帧")) &&
+                    previousImage!=screen->grab().toImage() &&
+                    previousWave!=dlg->findChild<QLabel*>("ScopeWaveform")->pixmap().toImage() &&
+                    saveWidget(dlg,"scope-refresh"),{{"titles",titles},{"visible",dlg && dlg->isVisible()},
+                    {"count",viewer->findChildren<QDialog*>("FrameScope").size()},
+                    {"sameGeometry",dlg && dlg->geometry()==previousPosition}});
+                if (dlg) {
+                    dlg->findChild<QPushButton*>("ScopeClear")->click();
+                    add("Release reference pixels",modes->count()==2 && modes->currentIndex()==0);
+                    dlg->close();
+                }
+            } else add("Frame scope opens",false);
+        }
+        if (runPart("tools")) {
+            openFile(mediaPath);
+            const bool restored=until([&]{return playback->isValid() && playback->totalFrames()==144 &&
+                QFileInfo(playback->currentPath()).fileName()==QFileInfo(mediaPath).fileName();});
+            playback->pause();
+            playback->clearInOutPoints();
+            playback->seekToFrame(0);
+            settlePlaybackInteraction(280);
+            auto* more=bar->findChild<QToolButton*>("PlaybackBarMore");
+            auto* opening=findChild<QAction*>("OpenPlaybackNotebook");
+            add("Notebook available from playback bar and menu",restored && more && more->menu() &&
+                more->menu()->actions().contains(opening) && action("OpenPlaybackNotebook"));
+            auto* book=findChild<QDialog*>("PlaybackNotebook");
+            if (!book) return results;
+            auto* search=book->findChild<QLineEdit*>("NotebookSearch");
+            auto* note=book->findChild<QLineEdit*>("NotebookNote");
+            auto* lines=book->findChild<QListView*>("NotebookLines");
+            auto count=[&]{return lines->model()->rowCount();};
+            auto click=[](QWidget* box,const char* name) {
+                auto* b=box->findChild<QPushButton*>(QString::fromLatin1(name));
+                if (!b || !b->isEnabled()) return false;
+                b->click();return true;
+            };
+            book->setProperty("automationSubtitles",fixture("captions.srt"));
+            click(book,"NotebookLoad");
+            add("Local SRT loads without translation",until([&]{return count()==3;}));
+            const bool reloaded=click(book,"NotebookReload") && until([&]{return count()==0;});
+            add("Return to current subtitles and reload a local file",reloaded && click(book,"NotebookLoad") &&
+                until([&]{return count()==3;}));
+            search->setText(QStringLiteral("焦距 摄影"));
+            QMetaObject::invokeMethod(search,"returnPressed");
+            add("Subtitle keywords jump to exact 1.375 s frame",count()==1 && until([&]{return playback->currentFrame()==33;}),
+                {{"found",count()},{"frame",playback->currentFrame()}});
+            note->setText(QStringLiteral("检查相机视角"));
+            QMetaObject::invokeMethod(note,"returnPressed");
+            book->setProperty("automationNotes",output.filePath("notes.txt"));
+            click(book,"NotebookExport");
+            QFile saved(output.filePath("notes.txt"));
+            const auto text=saved.open(QIODevice::ReadOnly) ? QString::fromUtf8(saved.readAll()) : QString();
+            add("Timestamped notes and UTF8 export",count()==4 && text.contains("00:00:01:09") &&
+                text.contains(QStringLiteral("检查相机视角")) && !text.contains(fixtureRoot) && saveWidget(book,"notebook"));
+            add("Remove selected note only",click(book,"NotebookRemove") && count()==3);
+            note->setText(QStringLiteral("保存到当前媒体"));
+            click(book,"NotebookAdd");
+            playback->setSpeed(playback->fps()*2.);
+            playback->seekToFrame(0);
+            auto* replay=findChild<QMenu*>("ReplayMenu");
+            if (replay) QMetaObject::invokeMethod(replay,"aboutToShow");
+            auto* left=findChild<QAction*>("TimeRemaining");
+            add("Remaining duration follows 2x",left && left->text().contains("00:00:03") && left->text().contains("2×"),
+                {{"display",left ? left->text() : QString()}});
+            playback->setSpeed(playback->fps());
+            playback->seekToFrame(138);
+            const bool rewound=action("Replay5") && playback->currentFrame()>=18 && playback->currentFrame()<43;
+            add("Replay seeks back five seconds and resumes",rewound && playback->playbackState()==1,
+                {{"frame",playback->currentFrame()}});
+            bool longReplay=true;
+            for (const auto* name:{"Replay10","Replay30"}) {
+                playback->pause();playback->seekToFrame(120);
+                longReplay=action(name) && playback->currentFrame()<24 && playback->playbackState()==1 && longReplay;
+            }
+            add("Long replay clamps to media start",longReplay);
+            auto* timer=findChild<QTimer*>("SleepPauseTimer");
+            for (int m:{15,30,60}) {
+                const auto name="SleepPause"+QByteArray::number(m);
+                add(QStringLiteral("Set sleep timer %1 min").arg(m),action(name.constData()) && timer &&
+                    timer->isActive() && timer->interval()==m*60000);
+            }
+            add("Cancel sleep timer preserves playback",action("SleepPauseCancel") && timer &&
+                !timer->isActive() && playback->playbackState()==1);
+            if (timer) timer->start(60);
+            add("Sleep deadline pauses player",timer && until([&]{return !timer->isActive() && playback->playbackState()==0;}));
+            const bool switched=media("RobotPlate.mov");
+            add("No subtitles or notes leak across media",switched && count()==0);
+            book->close();
+            bool opened=action("OpenInspirationBoard");
+            auto* board=findChild<QDialog*>("InspirationBoard");
+            if (!board || !opened) { add("Open inspiration board",false); return results; }
+            auto* rows=board->findChild<QListWidget*>("BoardCards");
+            auto* title=board->findChild<QLabel*>("BoardTitle");
+            auto* status=board->findChild<QLabel*>("BoardStatus");
+            auto* caption=board->findChild<QLineEdit*>("BoardCaption");
+            auto* palette=board->findChild<QLineEdit*>("BoardColor0");
+            playback->seekToFrame(6);
+            settlePlaybackInteraction(300);
+            click(board,"BoardCapture");
+            bool paletteReady=true;
+            for (int index=0;index<5;++index) {
+                const auto* swatch=board->findChild<QLineEdit*>(QStringLiteral("BoardColor%1").arg(index));
+                paletteReady=paletteReady && swatch && swatch->isReadOnly() && QColor(swatch->text()).isValid();
+            }
+            add("Capture current movie frame and compute color palette",paletteReady && rows->count()==1 &&
+                title->text().contains("RobotPlate.mov") && palette->isVisible() && QColor(palette->text()).isValid(),
+                {{"title",title->text()},{"firstColor",palette->text()}});
+            const QString thought=QStringLiteral("冷暖对比 <script>alert(1)</script> & “蓝”");
+            caption->setText(thought);
+            openFile(mediaPath);
+            const bool valid=until([&]{return playback->totalFrames()==144 && viewer->viewport()->hasDrawnSourceFrame();});
+            playback->pause();
+            playback->seekToFrame(25);settlePlaybackInteraction(370);
+            click(board,"BoardCapture");
+            add("Collect a second clip without losing the first",valid && rows->count()==2 &&
+                title->text().contains(QFileInfo(mediaPath).fileName()));
+            action("OpenPlaybackNotebook");
+            add("Recover notes when revisiting media",until([&]{return count()==4;}));
+            book->close();
+            auto append=[&](const QString& image,int expected) {
+                board->setProperty("automationImages",QStringList{image});
+                return click(board,"BoardImport") && until([&]{return rows->count()==expected;});
+            };
+            add("Add standalone local image",append(fixture("images/frame_0030.png"),3));
+            caption->setText(QStringLiteral("运动节奏    ·    手腕转折"));
+            const bool moved=click(board,"BoardUp") && rows->currentRow()==1 && title->text().contains("0030");
+            add("Reorder and restore removed cards",moved && click(board,"BoardDown") && rows->currentRow()==2 &&
+                click(board,"BoardDelete") && rows->count()==2 && click(board,"BoardRestore") && rows->count()==3 &&
+                caption->text().contains(QStringLiteral("手腕转折")) && saveWidget(board,"inspiration"));
+            auto write=[&](const char* id,const QString& file) {
+                const auto dest=output.filePath(file);
+                board->setProperty("automationOutput",dest);
+                return click(board,id) && until([&]{return status->text().startsWith(QStringLiteral("已保存")) &&
+                    QFileInfo(dest).size()>100;});
+            };
+            const bool project=write("BoardSave","demo.cgboard");
+            const bool png=write("BoardPng","grid.png");
+            const bool html=write("BoardHtml","board.html");
+            QFile page(output.filePath("board.html"));
+            const auto body=page.open(QIODevice::ReadOnly) ? page.readAll() : QByteArray();
+            add("Self contained HTML escapes text and excludes source paths",html &&
+                body.count("data:image/jpeg;base64,")==3 && body.contains("&lt;script&gt;") &&
+                !body.contains("<script>") && !body.contains(fixtureRoot.toUtf8()) && !body.contains("E:/"));
+            add("Three-card contact sheet PNG",png && QImage(output.filePath("grid.png")).size()==QSize(1712,532));
+            for (int i=0;i<3;++i) click(board,"BoardDelete");
+            add("Editable local board round trip",project && rows->count()==0 &&
+                append(output.filePath("demo.cgboard"),3) && caption->text()==thought);
+            for (int i=0;i<3;++i) click(board,"BoardDelete");
+            bool clean=rows->count()==0;
+            int sequence=0;
+            for (const auto& card : {qMakePair("images/frame_0001.png",QStringLiteral("起势   ·   手腕靠近画面上沿")),
+                                     qMakePair("images/frame_0030.png",QStringLiteral("转折   ·   关注夹爪和发光标记")),
+                                     qMakePair("images/frame_0048.png",QStringLiteral("收尾   ·   机位移开，底座离开画面"))}) {
+                clean=append(fixture(card.first),++sequence) && clean;
+                caption->setText(card.second);
+            }
+            add("Save a reusable three beat visual sequence",clean && write("BoardSave","movement.cgboard") &&
+                write("BoardPng","movement.png") && write("BoardHtml","movement.html") && saveWidget(board,"movement-ui"));
+            board->close();
+        }
+        return results;
+    }
+
     const bool savedNavigationSeconds = bar->navigationInSeconds();
     const int savedNavigationAmount = bar->navigationStepAmount();
     const bool savedDisplaySeconds = bar->displaySeconds();
@@ -598,18 +1539,22 @@ QJsonArray MainWindow::_runPlaybackInteractionSmokeChecks(const QString& mediaPa
         add("OCIO alpha", alpha && states.size() == 2 && states.front() != states.back());
         bool opened = false;
         QTimer closeDialog;
-        closeDialog.setSingleShot(true);
+        // Match the actual control, independent of title spelling and locale.
+        // Keep polling through any nested event loop used to prepare the dialog.
         connect(&closeDialog, &QTimer::timeout, &closeDialog, [&] {
             for (auto* widget : QApplication::topLevelWidgets()) {
                 auto* dialog = qobject_cast<QDialog*>(widget);
-                if (!dialog || !dialog->isVisible() || !dialog->windowTitle().contains("OCIO")) continue;
-                opened = true;
+                if (!dialog || !dialog->isVisible() || dialog->objectName() != QStringLiteral("OcioDisplayDialog")) continue;
+                closeDialog.stop();
+                opened = dialog->findChild<QComboBox*>("ocioInput") && dialog->findChild<QComboBox*>("ocioView");
                 dialog->reject();
+                break;
             }
         });
-        closeDialog.start(60);
+        closeDialog.start(40);
         const bool dispatched = _executeCommandId("ocio.settings");
         if (closeDialog.isActive()) settlePlaybackInteraction(100);
+        closeDialog.stop();
         add("OCIO settings dialog", dispatched && opened);
     }
 
@@ -1374,16 +2319,30 @@ QJsonArray MainWindow::_runPlaybackInteractionSmokeChecks(const QString& mediaPa
             const double initial = display->benchmarkDiagnostics()["drawn_source_frame_changes"].toDouble();
             playback->forward();
             double maxLag = 0.;
+            QJsonArray samples;
             timer.restart();
             while (timer.elapsed() < 3600) {
                 settlePlaybackInteraction(80);
-                maxLag = std::max(maxLag, std::abs(displayed() - native->getCurrentTime().to_seconds()));
+                const auto clock = native->getCurrentTime();
+                const auto& ready = native->getCurrentVideo();
+                const auto rendered = display->benchmarkDiagnostics();
+                const double drawn = rendered["last_drawn_source_seconds"].toDouble(-1.);
+                maxLag = std::max(maxLag, std::abs(drawn - clock.to_seconds()));
+                double lead = -1.;
+                for (const auto& range : native->observeCacheInfo()->get().video) {
+                    if (range.contains(clock)) lead = (range.end_time_inclusive() - clock).to_seconds();
+                }
+                samples.append(QJsonObject{
+                    {"elapsedMs", double(timer.elapsed())}, {"clock", clock.to_seconds()},
+                    {"ready", ready.empty() ? -1. : ready.front().time.to_seconds()},
+                    {"drawn", drawn}, {"cachedAhead", lead}, {"dropped", double(native->getDroppedFrames())},
+                    {"drawAgeMs", rendered["drawn_source_age_ms"]}, {"paintMs", rendered["paint_cpu_total_ms"]}});
             }
             const double changes = display->benchmarkDiagnostics()["drawn_source_frame_changes"].toDouble() - initial;
             add("HEVC output follows playback after holding a distant frame",
                 changes >= 54 && maxLag < .5 && native->getCacheOptions() == saved,
                 {{"sourceFrameChanges", changes}, {"maxClockGapSeconds", maxLag},
-                 {"cacheRestored", native->getCacheOptions() == saved}});
+                 {"cacheRestored", native->getCacheOptions() == saved}, {"samples", samples}});
             if (qEnvironmentVariableIsSet("CGPLAY_CHECK_CACHE_GROWTH")) {
                 QJsonArray samples;
                 for (int i = 0; i < 30; ++i) {

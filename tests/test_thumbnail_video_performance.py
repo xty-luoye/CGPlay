@@ -163,6 +163,22 @@ static bool batch(const QString& path, double fps = 24.0, int expectedStarts = 1
     return valid && report["ffmpegStarts"].toInt() == expectedStarts;
 }
 
+static bool heavyClipFallback(const QString& path)
+{
+    // The proxy rejects CUDA. The timeline and poster must each retry once
+    // with software decoding and produce a real preview at the correct size.
+    if (!batch(path, 30.0, 2)) return false;
+    MediaInfo info;
+    info.width = 7680;
+    info.height = 4320;
+    info.frameCount = 300;
+    info.fps = 30.0;
+    const auto poster = ThumbnailService::makePlaylistImage(path, {}, &info);
+    report["posterStarts"] = ffmpegStarts() - 2;
+    report["posterWidth"] = poster.width();
+    return poster.size() == QSize(160, 96) && report["posterStarts"].toInt() == 2;
+}
+
 static bool trackColors(const QString& path, bool expectRed)
 {
     const auto matches = [expectRed](const QImage& image) {
@@ -255,6 +271,7 @@ int main(int argc, char** argv)
     const QString path = argc > 2 ? QString::fromLocal8Bit(argv[2]) : QString();
     const bool ok = scenario == "batch" ? batch(path) :
         scenario == "cuda-fallback" ? batch(path, 60.0, 2) :
+        scenario == "heavy-cuda-fallback" ? heavyClipFallback(path) :
         scenario == "track-first" ? trackColors(path, true) :
         scenario == "track-default" ? trackColors(path, false) :
         scenario == "cache" ? cacheReuse(path) :
@@ -346,7 +363,7 @@ class ThumbnailVideoPerformance(unittest.TestCase):
         env["CGPLAY_TEST_FFMPEG"] = str(self.proxy)
         env["CGPLAY_TEST_FFPROBE"] = str(FFMPEG.with_name("ffprobe.exe"))
         env["CGPLAY_REAL_FFMPEG"] = str(FFMPEG)
-        if scenario in ("cuda-fallback", "long-cuda-fallback"):
+        if scenario in ("cuda-fallback", "long-cuda-fallback", "heavy-cuda-fallback"):
             env["CGPLAY_TEST_REJECT_CUDA"] = "1"
         env["CGPLAY_TEST_CACHE_ROOT"] = str(cache_root or ARTIFACT / ("cache_root_" + scenario))
         result = subprocess.run([str(self.runner), scenario, str(path)], cwd=ARTIFACT, env=env,
@@ -368,6 +385,10 @@ class ThumbnailVideoPerformance(unittest.TestCase):
     def test_8k_hevc_falls_back_to_software_when_cuda_is_unavailable(self):
         with tempfile.TemporaryDirectory(dir=ARTIFACT) as cache_root:
             self.run_scenario("cuda-fallback", ROOT / "tests/media/8k_60fps.mp4", cache_root)
+
+    def test_8k30_10bit_hevc_batch_and_poster_fall_back_once(self):
+        with tempfile.TemporaryDirectory(dir=ARTIFACT) as cache_root:
+            self.run_scenario("heavy-cuda-fallback", ROOT / "tests/media/8k_h265_10bit.mp4", cache_root)
 
     def test_4k_10bit_hevc_falls_back_when_cuda_is_unavailable(self):
         with tempfile.TemporaryDirectory(dir=ARTIFACT) as cache_root:

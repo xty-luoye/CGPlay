@@ -10,6 +10,8 @@
 
 #include <memory>
 
+class QMenu;
+
 namespace cgplay {
 
 class IPlaybackService;
@@ -31,6 +33,8 @@ public:
     IPlaybackService* playbackService() const;
     TlViewport* viewport() const;
     void invalidateView();
+    void addInspectionMenus(QMenu*);
+    QString inspectionLabel() const;
 
     int mediaW() const { return _mediaW; }
     int mediaH() const { return _mediaH; }
@@ -104,6 +108,8 @@ private:
     int _mediaW = 1920;
     int _mediaH = 1080;
     friend class MainWindow;
+    friend class ReviewInspector;
+    void _inspectionChanged();
 };
 
 } // namespace cgplay
